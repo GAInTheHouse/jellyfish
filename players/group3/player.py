@@ -78,7 +78,7 @@ class Player3(Player):
 
     def __init__(self, memory_size, lifetime_days, rng, strategies=None):
         super().__init__(memory_size, lifetime_days, rng)
-        # None reads GROUP3_STRATEGIES; unset means every switch is on.
+        # None reads GROUP3_STRATEGIES. Unset is the shipped pair: season and predator.
         self.strategies = Strategies.resolve(strategies)
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:

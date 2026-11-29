@@ -1,5 +1,7 @@
 """Departure-day rules for the season switch."""
 
+import os
+
 from players.group3.schedule import (
     LAST_DAY_OF_SUMMER,
     LAST_DAY_OF_WINTER,
@@ -35,6 +37,17 @@ def test_two_hundred_fifty_day_trip_does_not_depart_once_capacity_exists():
 def test_zero_capacity_never_departs_for_breeding():
     assert not should_leave_for_breeding(256, 10, reproduction_capacity=0)
     assert not should_leave_for_breeding(166, 100, reproduction_capacity=0)
+
+
+def test_shipped_default_is_season_and_predator():
+    from players.group3.strategies import Strategies
+
+    os.environ.pop("GROUP3_STRATEGIES", None)
+    shipped = Strategies.resolve(None)
+    assert shipped.label() == "season+predator"
+    assert shipped.season and shipped.predator
+    assert not shipped.stagger and not shipped.linalg
+    assert Strategies.resolve("full").label() == "full"
 
 
 def test_feeding_departure_aims_at_the_start_of_summer():

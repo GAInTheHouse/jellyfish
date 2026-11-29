@@ -1,7 +1,7 @@
 """Named behavior switches for group 3.
 
-The shipped player enables every switch. The ablation harness turns them off
-one at a time so each change can be compared with today's jellyfish. Set
+The player the graders run leaves for the season and loiters outside the
+predator. Stagger and the linear-algebra search stay off unless named. Set
 ``GROUP3_STRATEGIES`` to ``baseline``, ``full``, or a comma-separated list
 (``season,predator``). An explicit argument always wins over the environment.
 """
@@ -21,8 +21,8 @@ class Strategies:
 
     season: bool = True
     predator: bool = True
-    stagger: bool = True
-    linalg: bool = True
+    stagger: bool = False
+    linalg: bool = False
 
     @classmethod
     def from_names(cls, names: set[str]) -> Strategies:
@@ -30,7 +30,7 @@ class Strategies:
 
     @classmethod
     def resolve(cls, explicit: Strategies | str | None = None) -> Strategies:
-        """Resolve a switch set. ``None`` reads the environment, defaulting to all on."""
+        """Resolve a switch set. ``None`` reads the environment, else the shipped pair."""
         if isinstance(explicit, Strategies):
             return explicit
         if explicit is None:
@@ -41,7 +41,7 @@ class Strategies:
         if text in ("", "baseline", "none", "off"):
             return cls.from_names(set())
         if text in ("full", "all", "on"):
-            return cls()
+            return cls(season=True, predator=True, stagger=True, linalg=True)
         names = {
             part.strip() for part in text.replace("+", ",").split(",") if part.strip()
         }
