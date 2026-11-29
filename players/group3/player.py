@@ -7,6 +7,11 @@ here is a pure function of (snapshot, decoded memory).
 
 from __future__ import annotations
 
+import contextvars
+import random
+from dataclasses import dataclass
+from math import hypot
+
 from core import constants
 from core.action import Action
 from core.depth import Depth
@@ -15,6 +20,7 @@ from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
 from players.group3 import navigation
 from players.group3.memory import (
+    MAXIMUM_BORDER_SAMPLES,
     MAXIMUM_INTERIOR_POINTS_PER_ZONE,
     JellyfishMemory,
     Mode,
@@ -23,8 +29,15 @@ from players.group3.memory import (
     ZoneKnowledge,
     read_memory,
     required_memory_bytes,
+    stores_movement_plan,
+    stores_salt,
     write_memory,
 )
+from players.group3.schedule import (
+    should_leave_for_breeding,
+    should_leave_for_feeding,
+)
+from players.group3.strategies import Strategies
 
 # Loitering jellyfish head back to their anchor beyond this distance.
 MAXIMUM_DISTANCE_FROM_ANCHOR_KM = 100.0
@@ -44,18 +57,43 @@ MINIMUM_INTERIOR_POINT_SPACING_KM = 40.0
 CENTER_CONTRADICTION_TOLERANCE_KM = 60.0
 
 
+@dataclass(frozen=True)
+class _ActContext:
+    """Everything `act` knows that the pure helpers need. Not jellyfish state."""
+
+    strategies: Strategies
+    memory_size: int
+    rng: random.Random
+
+
+_ACT: contextvars.ContextVar[_ActContext] = contextvars.ContextVar("group3_act")
+
+
+def _ctx() -> _ActContext:
+    return _ACT.get()
+
+
 class Player3(Player):
     """Group 3's jellyfish policy (stateless: memory is `snapshot.memory`)."""
+
+    def __init__(self, memory_size, lifetime_days, rng, strategies=None):
+        super().__init__(memory_size, lifetime_days, rng)
+        # None reads GROUP3_STRATEGIES; unset means every switch is on.
+        self.strategies = Strategies.resolve(strategies)
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
         if self.memory_size < required_memory_bytes(self.memory_size):
             # Not enough memory for this design: drift slowly, eat and breed.
             return Action(FALLBACK_DEPTH)
 
-        state = read_memory(snapshot.memory)
-        update_knowledge(state, snapshot)
-        chosen_depth = choose_depth(state, snapshot)
-        write_memory(snapshot.memory, state)
+        token = _ACT.set(_ActContext(self.strategies, self.memory_size, self.rng))
+        try:
+            state = read_memory(snapshot.memory)
+            update_knowledge(state, snapshot)
+            chosen_depth = choose_depth(state, snapshot)
+            write_memory(snapshot.memory, state)
+        finally:
+            _ACT.reset(token)
         # Eating / reproducing are no-ops outside the right zone and season.
         return Action(chosen_depth, eat=True, reproduce=True)
 
@@ -103,6 +141,9 @@ def initialize_original(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> 
     state.is_initialized = True
     state.mode = Mode.DISCOVER_CURRENTS
     state.position = START_POSITION
+    # One draw per original, and only when the byte will still be there tomorrow.
+    if _ctx().strategies.stagger and stores_salt(_ctx().memory_size):
+        state.salt = _ctx().rng.randrange(256)
     remember_zone_membership(state, snapshot)
 
 
@@ -163,12 +204,16 @@ def record_zone_border_crossings(
     """Detect entering / exiting each zone and try to pin down its center."""
     for zone_index, is_inside in sensed_zone_membership(snapshot).items():
         zone = state.zones[zone_index]
-        if is_inside != zone.was_inside_yesterday and not zone.center_known:
+        crossed = is_inside != zone.was_inside_yesterday
+        # The least-squares fit keeps listening after the first center so later
+        # crossings can correct it. The chord solver stops at the first pair.
+        if crossed and (not zone.center_known or _ctx().strategies.linalg):
             record_border_crossing(
                 zone,
                 state.position,
                 snapshot.velocity,
                 is_entry=is_inside,
+                use_linalg=_ctx().strategies.linalg,
             )
         zone.was_inside_yesterday = is_inside
 
@@ -178,9 +223,32 @@ def record_border_crossing(
     position: Point,
     velocity: Point,
     is_entry: bool,
+    use_linalg: bool = False,
 ) -> None:
     """Pair this crossing with the stored one; otherwise keep it for later."""
     border_point = navigation.approximate_border_point(position, velocity)
+    inward = navigation.inward_direction(velocity, is_entry)
+    if use_linalg:
+        zone.border_samples.append((border_point, inward))
+        if len(zone.border_samples) > MAXIMUM_BORDER_SAMPLES:
+            zone.border_samples = zone.border_samples[-MAXIMUM_BORDER_SAMPLES:]
+        if len(zone.border_samples) >= 2:
+            estimated_center = navigation.estimate_zone_center_from_samples(
+                zone.border_samples
+            )
+            if estimated_center is not None:
+                # A later crossing may only refine the center. A jump means the
+                # extra rows were a bad chord, and the earlier estimate stands.
+                if (
+                    zone.center_known
+                    and navigation.torus_distance(zone.center, estimated_center) > 40
+                ):
+                    zone.border_samples = zone.border_samples[-1:]
+                    return
+                zone.center_known = True
+                zone.center = estimated_center
+                zone.border_crossing_known = False
+                return
     if zone.border_crossing_known:
         estimated_center = navigation.estimate_zone_center(
             zone.border_crossing_point,
@@ -240,7 +308,21 @@ def discard_center_if_contradicted(
     if is_contradicted:
         zone.center_known = False
         zone.border_crossing_known = False
+        zone.border_samples = []
         zone.interior_points = [position] if is_inside else []
+
+
+def zone_anchor(state: JellyfishMemory, zone_index: ZoneIndex) -> Point | None:
+    """Travel target. With the predator switch, this sits outside that disk."""
+    point = best_known_zone_point(state, zone_index)
+    if point is None or not _ctx().strategies.predator:
+        return point
+    if zone_index == ZoneIndex.PREDATOR:
+        return point
+    predator = state.zones[ZoneIndex.PREDATOR]
+    if not predator.center_known:
+        return point
+    return navigation.safe_anchor(point, predator.center)
 
 
 def best_known_zone_point(
@@ -327,7 +409,23 @@ def begin_travel(
 
 def begin_comb_search(state: JellyfishMemory) -> None:
     state.mode = Mode.COMB_SEARCH
-    set_plan(state, navigation.plan_comb(current_velocities(state)), repeats=True)
+    strategies = _ctx().strategies
+    velocities = current_velocities(state)
+    if strategies.stagger and state.salt % 16 != 0:
+        set_plan(
+            state, navigation.plan_comb_prelude(velocities, state.salt), repeats=False
+        )
+    else:
+        set_plan(
+            state,
+            navigation.plan_comb(
+                velocities,
+                salt=state.salt,
+                stagger=strategies.stagger,
+                use_solver=strategies.linalg,
+            ),
+            repeats=True,
+        )
 
 
 # ------------------------------------------------------------ season helpers
@@ -357,7 +455,116 @@ def can_arrive_before_winter_ends(
 # -------------------------------------------------------------- mode handlers
 # Each handler returns today's depth, or None after switching `state.mode`
 # (the new mode's handler is then run on the same day).
+def outward_from_predator(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> Point:
+    """Direction that leaves the predator disk, or the reverse of the way in."""
+    predator = state.zones[ZoneIndex.PREDATOR]
+    if predator.center_known:
+        return navigation.torus_displacement(predator.center, state.position)
+    if predator.border_crossing_known:
+        velocity = predator.border_crossing_velocity
+        if predator.border_crossing_is_entry:
+            return (-velocity[0], -velocity[1])
+        return velocity
+    return (-snapshot.velocity[0], -snapshot.velocity[1])
+
+
+def flee_depth(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> Depth | None:
+    """Ride the current most aligned with the way out of the predator zone."""
+    if not _ctx().strategies.predator or not snapshot.in_predator_zone:
+        return None
+    if state.mode == Mode.DISCOVER_CURRENTS or not all(state.current_heading_known):
+        return None
+    outward = outward_from_predator(state, snapshot)
+    if hypot(*outward) < 1e-6:
+        return None
+    depth_index = navigation.depth_best_aligned(current_velocities(state), outward)
+    return Depth(depth_index)
+
+
+def _install_plan(
+    state: JellyfishMemory,
+    plan: navigation.MovementPlan,
+    repeats: bool,
+    *,
+    reset_day: bool,
+) -> None:
+    day = state.current_day_in_plan
+    set_plan(state, plan, repeats)
+    if not reset_day:
+        state.current_day_in_plan = day
+
+
+def rebuild_unpersisted_plan(
+    state: JellyfishMemory, snapshot: JellyfishSnapshot
+) -> None:
+    """32- and 16-byte layouts forget plan days. Rebuild today's plan in place."""
+    strategies = _ctx().strategies
+    velocities = current_velocities(state)
+    if state.mode == Mode.COMB_SEARCH:
+        if strategies.stagger and not state.plan_repeats:
+            prelude = navigation.plan_comb_prelude(velocities, state.salt)
+            prelude_days = navigation.plan_total_days(prelude)
+            if prelude_days == 0 or state.current_day_in_plan >= prelude_days:
+                state.plan_days_per_depth = [0] * navigation.NUMBER_OF_DEPTHS
+                state.plan_repeats = False
+                return
+            _install_plan(state, prelude, False, reset_day=False)
+            return
+        comb = navigation.plan_comb(
+            velocities,
+            salt=state.salt,
+            stagger=strategies.stagger,
+            use_solver=strategies.linalg,
+        )
+        _install_plan(state, comb, True, reset_day=False)
+        total_days = navigation.plan_total_days(comb)
+        if total_days:
+            state.current_day_in_plan %= total_days
+        return
+    if state.mode in (Mode.TRAVEL_TO_BREEDING, Mode.TRAVEL_TO_FEEDING):
+        zone_index = (
+            ZoneIndex.BREEDING
+            if state.mode == Mode.TRAVEL_TO_BREEDING
+            else ZoneIndex.FEEDING
+        )
+        destination = zone_anchor(state, zone_index)
+        plan = plan_travel_to(state, destination) if destination is not None else None
+        if plan is None:
+            clear_plan(state)
+        else:
+            set_plan(state, plan, repeats=False)
+        return
+    if state.mode in (Mode.AT_FEEDING, Mode.AT_BREEDING):
+        zone_index = (
+            ZoneIndex.FEEDING if state.mode == Mode.AT_FEEDING else ZoneIndex.BREEDING
+        )
+        _install_station_plan(state, snapshot, zone_index)
+
+
+def _install_station_plan(
+    state: JellyfishMemory, snapshot: JellyfishSnapshot, zone_index: ZoneIndex
+) -> None:
+    """Closed-loop loiter or return, used when the plan itself is not stored."""
+    anchor = zone_anchor(state, zone_index) or state.position
+    distance = navigation.torus_distance(state.position, anchor)
+    in_zone = sensed_zone_membership(snapshot)[zone_index]
+    if distance > MAXIMUM_DISTANCE_FROM_ANCHOR_KM or not in_zone:
+        return_plan = plan_travel_to(state, anchor)
+        if return_plan is not None and navigation.plan_total_days(return_plan) > 0:
+            set_plan(state, return_plan, repeats=False)
+            return
+    loiter_plan = navigation.plan_loiter_for_headings(
+        state.current_heading_steps, use_kernel=_ctx().strategies.linalg
+    )
+    _install_plan(state, loiter_plan, True, reset_day=False)
+    total_days = navigation.plan_total_days(loiter_plan)
+    if total_days:
+        state.current_day_in_plan %= total_days
+
+
 def choose_depth(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> Depth:
+    if not stores_movement_plan(_ctx().memory_size):
+        rebuild_unpersisted_plan(state, snapshot)
     for _ in range(MAXIMUM_MODE_TRANSITIONS_PER_DAY):
         chosen_depth = MODE_HANDLERS[state.mode](state, snapshot)
         if chosen_depth is not None:
@@ -384,6 +591,20 @@ def handle_comb_search(
         state.mode = Mode.AT_FEEDING
         clear_plan(state)
         return None
+    # The salted prelude is a one-shot leg; the comb itself repeats.
+    if _ctx().strategies.stagger and not state.plan_repeats and is_plan_finished(state):
+        set_plan(
+            state,
+            navigation.plan_comb(
+                current_velocities(state),
+                salt=state.salt,
+                stagger=True,
+                use_solver=_ctx().strategies.linalg,
+            ),
+            repeats=True,
+        )
+    # A sweep that crosses the predator rides through. Reversing out and then
+    # resuming the same leg walks back into the disk and stays there.
     return follow_plan(state)
 
 
@@ -394,13 +615,19 @@ def handle_travel(
     arrival_mode: Mode,
 ) -> Depth | None:
     """Run a one-shot travel plan; re-plan a few times if it misses the zone."""
+    # Stop on the day the target is sensed, so a long leg cannot carry us
+    # out the far side and into the wrong season.
+    if _ctx().strategies.season and sensed_zone_membership(snapshot)[target_zone]:
+        state.mode = arrival_mode
+        clear_plan(state)
+        return None
     if not is_plan_finished(state):
         return follow_plan(state)
 
     is_in_target_zone = sensed_zone_membership(snapshot)[target_zone]
     if not is_in_target_zone and state.travel_retry_count < MAXIMUM_TRAVEL_RETRIES:
         state.travel_retry_count += 1
-        destination = best_known_zone_point(state, target_zone)
+        destination = zone_anchor(state, target_zone)
         plan = plan_travel_to(state, destination) if destination else None
         if plan is not None and navigation.plan_total_days(plan) > 0:
             set_plan(state, plan, repeats=False)
@@ -428,11 +655,18 @@ def hold_station(
     state: JellyfishMemory, snapshot: JellyfishSnapshot, zone_index: ZoneIndex
 ) -> Depth:
     """Loiter around the zone's anchor, heading back whenever we stray."""
-    # TODO(predator): shift the anchor out of the predator zone when it overlaps.
+    # Sitting in the predator is what prevents births. A trip or a comb is
+    # allowed to cross; a station is not.
+    if snapshot.in_predator_zone and (state.plan_repeats or is_plan_finished(state)):
+        fled = flee_depth(state, snapshot)
+        if fled is not None:
+            return fled
+    if not stores_movement_plan(_ctx().memory_size):
+        return follow_plan(state)
     if not state.plan_repeats and not is_plan_finished(state):
         return follow_plan(state)  # still on the way back to the anchor
 
-    anchor = best_known_zone_point(state, zone_index) or state.position
+    anchor = zone_anchor(state, zone_index) or state.position
     distance_from_anchor = navigation.torus_distance(state.position, anchor)
     is_in_zone = sensed_zone_membership(snapshot)[zone_index]
     if distance_from_anchor > MAXIMUM_DISTANCE_FROM_ANCHOR_KM or not is_in_zone:
@@ -442,7 +676,9 @@ def hold_station(
             return follow_plan(state)
 
     if not is_loitering(state):
-        loiter_plan = navigation.plan_loiter_for_headings(state.current_heading_steps)
+        loiter_plan = navigation.plan_loiter_for_headings(
+            state.current_heading_steps, use_kernel=_ctx().strategies.linalg
+        )
         set_plan(state, loiter_plan, repeats=True)
     return follow_plan(state)
 
@@ -452,31 +688,77 @@ def try_leaving_feeding_for_breeding(
 ) -> bool:
     """Start the trip to the breeding zone when it is time; True if we left.
 
-    - Fall / winter with capacity: go, as long as we can still arrive in winter.
-    - Summer: stay and keep feeding. Only when we have drifted out anyway and
-      waiting longer would make us miss the winter do we leave early.
-    - Otherwise (no capacity, or spring): stay and wait for the next summer.
+    With the season switch, departure is the day that arrives just before
+    winter (day 271), not the first day of fall. Without it, fall / winter
+    with capacity leaves as soon as the route still arrives before day 360,
+    and summer only leaves when waiting would miss the winter entirely.
     """
     capacity = expected_reproduction_capacity(state, snapshot)
     if capacity < 1:
         return False
-    if snapshot.season == Season.SUMMER and snapshot.in_feeding_zone:
+    destination = zone_anchor(state, ZoneIndex.BREEDING)
+    if destination is None:
         return False
-
-    destination = best_known_zone_point(state, ZoneIndex.BREEDING)
     plan = plan_travel_to(state, destination)
     if plan is None:
         return False
-    travel_days = navigation.plan_total_days(plan)
-    if snapshot.season == Season.SUMMER:
-        # Leave only if returning to feed first would risk the whole winter.
-        days_needed = capacity + BREEDING_ARRIVAL_MARGIN_DAYS
-        if can_arrive_before_winter_ends(snapshot, travel_days, days_needed):
+    # With the season switch, schedule from the day the path enters the disk.
+    # The center is farther along the same plan, and we stop at the rim.
+    if _ctx().strategies.season:
+        displacement = navigation.torus_displacement(state.position, destination)
+        # A known center is the middle of the disk. An interior point (the
+        # ancestor's start) can sit a radius off-center, so the disk is wider.
+        radius = (
+            navigation.ZONE_RADIUS
+            if state.zones[ZoneIndex.BREEDING].center_known
+            else 2 * navigation.ZONE_RADIUS
+        )
+        travel_days = navigation.days_until_within(
+            plan, current_velocities(state), displacement, radius
+        )
+    else:
+        travel_days = navigation.plan_total_days(plan)
+    if _ctx().strategies.season:
+        if not should_leave_for_breeding(snapshot.day_of_year, travel_days, capacity):
             return False
-    elif not can_arrive_before_winter_ends(snapshot, travel_days):
-        return False
+    else:
+        if snapshot.season == Season.SUMMER and snapshot.in_feeding_zone:
+            return False
+        if snapshot.season == Season.SUMMER:
+            # Leave only if returning to feed first would risk the whole winter.
+            days_needed = capacity + BREEDING_ARRIVAL_MARGIN_DAYS
+            if can_arrive_before_winter_ends(snapshot, travel_days, days_needed):
+                return False
+        elif not can_arrive_before_winter_ends(snapshot, travel_days):
+            return False
 
     begin_travel(state, Mode.TRAVEL_TO_BREEDING, plan)
+    return True
+
+
+def try_leaving_breeding_for_feeding(
+    state: JellyfishMemory, snapshot: JellyfishSnapshot
+) -> bool:
+    """Leave for the feeding zone on the day that arrives just before summer."""
+    destination = zone_anchor(state, ZoneIndex.FEEDING)
+    if destination is None:
+        begin_comb_search(state)
+        return True
+    plan = plan_travel_to(state, destination)
+    if plan is None:
+        return False
+    displacement = navigation.torus_displacement(state.position, destination)
+    radius = (
+        navigation.ZONE_RADIUS
+        if state.zones[ZoneIndex.FEEDING].center_known
+        else 2 * navigation.ZONE_RADIUS
+    )
+    travel_days = navigation.days_until_within(
+        plan, current_velocities(state), displacement, radius
+    )
+    if not should_leave_for_feeding(snapshot.day_of_year, travel_days):
+        return False
+    begin_travel(state, Mode.TRAVEL_TO_FEEDING, plan)
     return True
 
 
@@ -493,6 +775,21 @@ def handle_at_breeding(
     state: JellyfishMemory, snapshot: JellyfishSnapshot
 ) -> Depth | None:
     """Wait for winter and breed; head for the feeding zone once done."""
+    if _ctx().strategies.season:
+        # Breeding only counts in winter. An early arrival holds at the anchor
+        # through fall instead of being the plan.
+        waiting_to_breed = snapshot.reproduction_capacity > 0 and snapshot.season in (
+            Season.FALL,
+            Season.WINTER,
+        )
+        if waiting_to_breed and snapshot.season == Season.WINTER:
+            return hold_station(state, snapshot, ZoneIndex.BREEDING)
+        if waiting_to_breed and snapshot.season == Season.FALL:
+            return hold_station(state, snapshot, ZoneIndex.BREEDING)
+        if try_leaving_breeding_for_feeding(state, snapshot):
+            return None
+        return hold_station(state, snapshot, ZoneIndex.BREEDING)
+
     can_still_breed = (
         snapshot.season in (Season.FALL, Season.WINTER)
         and snapshot.reproduction_capacity > 0
@@ -500,7 +797,7 @@ def handle_at_breeding(
     if can_still_breed:
         return hold_station(state, snapshot, ZoneIndex.BREEDING)
 
-    feeding_destination = best_known_zone_point(state, ZoneIndex.FEEDING)
+    feeding_destination = zone_anchor(state, ZoneIndex.FEEDING)
     if feeding_destination is None:
         begin_comb_search(state)  # should not happen: parents have fed before
         return None

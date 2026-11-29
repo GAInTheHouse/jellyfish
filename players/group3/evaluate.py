@@ -33,6 +33,7 @@ DEFAULT_INITIAL_POPULATIONS = [10, 20, 40]
 DEFAULT_LIFETIMES_YEARS = [3.0, 4.0, 5.0]
 DEFAULT_DAYS = 3600
 DEFAULT_MEMORY_BYTES = 1024
+DEFAULT_STRATEGIES = "full"
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class RunArguments:
     lifetime_years: float
     days: int
     memory_bytes: int
+    variant: str
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,7 @@ class RunResult:
     lifetime_years: float
     days: int
     memory_bytes: int
+    variant: str
     total_jellyfish: int  # initial + every birth during the run
     surviving: int
     eaten: int
@@ -75,9 +78,12 @@ def build_run_grid(
     lifetimes_years: list[float],
     days: int,
     memory_bytes: int,
+    variant: str,
 ) -> list[RunArguments]:
     return [
-        RunArguments(seed, initial_jellyfish, lifetime_years, days, memory_bytes)
+        RunArguments(
+            seed, initial_jellyfish, lifetime_years, days, memory_bytes, variant
+        )
         for seed, initial_jellyfish, lifetime_years in product(
             seeds, initial_populations, lifetimes_years
         )
@@ -103,8 +109,15 @@ def run_simulation(run_arguments: RunArguments) -> RunResult:
         "-M",
         str(run_arguments.memory_bytes),
     ]
+    environment = os.environ.copy()
+    environment["GROUP3_STRATEGIES"] = run_arguments.variant
     completed = subprocess.run(
-        command, cwd=REPOSITORY_ROOT, capture_output=True, text=True, check=False
+        command,
+        cwd=REPOSITORY_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=environment,
     )
     if completed.returncode != 0:
         raise RuntimeError(f"simulation failed: {completed.stderr.strip()}")
@@ -158,12 +171,13 @@ def evaluate(
     lifetimes_years: list[float],
     days: int = DEFAULT_DAYS,
     memory_bytes: int = DEFAULT_MEMORY_BYTES,
+    variant: str = DEFAULT_STRATEGIES,
     worker_count: int | None = None,
     csv_path: Path | None = None,
 ) -> Path:
     """Run the whole grid, write the CSV, and return its path."""
     run_grid = build_run_grid(
-        seeds, initial_populations, lifetimes_years, days, memory_bytes
+        seeds, initial_populations, lifetimes_years, days, memory_bytes, variant
     )
     # Threads are enough: each run is its own subprocess.
     with ThreadPoolExecutor(max_workers=worker_count or os.cpu_count()) as executor:
@@ -189,6 +203,11 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument("--days", type=int, default=DEFAULT_DAYS)
     parser.add_argument("--memory", type=int, default=DEFAULT_MEMORY_BYTES)
+    parser.add_argument(
+        "--strategies",
+        default=DEFAULT_STRATEGIES,
+        help="baseline, full, or a comma list such as season,predator",
+    )
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--output", type=Path, default=None, help="CSV path")
     return parser.parse_args()
@@ -202,6 +221,7 @@ if __name__ == "__main__":
         arguments.lifetimes,
         arguments.days,
         arguments.memory,
+        arguments.strategies,
         arguments.workers,
         arguments.output,
     )
