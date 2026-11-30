@@ -1,9 +1,10 @@
 """Named behavior switches for group 3.
 
 The player the graders run leaves for the season and loiters outside the
-predator. Stagger and the linear-algebra search stay off unless named. Set
-``GROUP3_STRATEGIES`` to ``baseline``, ``full``, or a comma-separated list
-(``season,predator``). An explicit argument always wins over the environment.
+predator. Stagger, the linear-algebra search, and the one-way-current rescues
+stay off unless named. Set ``GROUP3_STRATEGIES`` to ``baseline``, ``full``,
+or a comma-separated list (``season,predator,sprint``). An explicit argument
+always wins over the environment.
 """
 
 from __future__ import annotations
@@ -11,7 +12,11 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-STRATEGY_NAMES = ("season", "predator", "stagger", "linalg")
+# The four switches in the original comparison. ``full`` still means these.
+CORE_STRATEGY_NAMES = ("season", "predator", "stagger", "linalg")
+# Rescues for an ocean whose currents all share one half-plane.
+RESCUE_STRATEGY_NAMES = ("sprint", "clear", "rim", "park")
+STRATEGY_NAMES = CORE_STRATEGY_NAMES + RESCUE_STRATEGY_NAMES
 _ENVIRONMENT_VARIABLE = "GROUP3_STRATEGIES"
 
 
@@ -23,6 +28,14 @@ class Strategies:
     predator: bool = True
     stagger: bool = False
     linalg: bool = False
+    # Leave the predator on the current that exits soonest, search included.
+    sprint: bool = False
+    # Do not end a trip while still inside the predator.
+    clear: bool = False
+    # On a one-way ocean, slide the route out to the predator's rim.
+    rim: bool = False
+    # On a one-way ocean, wait only while the next day stays out of the predator.
+    park: bool = False
 
     @classmethod
     def from_names(cls, names: set[str]) -> Strategies:
@@ -40,8 +53,11 @@ class Strategies:
         text = explicit.strip().lower()
         if text in ("", "baseline", "none", "off"):
             return cls.from_names(set())
-        if text in ("full", "all", "on"):
+        if text == "full":
+            # The original four. The rescues stay off so older comparisons hold.
             return cls(season=True, predator=True, stagger=True, linalg=True)
+        if text in ("all", "on"):
+            return cls(**{name: True for name in STRATEGY_NAMES})
         names = {
             part.strip() for part in text.replace("+", ",").split(",") if part.strip()
         }
@@ -54,6 +70,10 @@ class Strategies:
         enabled = [name for name in STRATEGY_NAMES if getattr(self, name)]
         if not enabled:
             return "baseline"
-        if len(enabled) == len(STRATEGY_NAMES):
+        core_on = all(getattr(self, name) for name in CORE_STRATEGY_NAMES)
+        rescue_on = any(getattr(self, name) for name in RESCUE_STRATEGY_NAMES)
+        if core_on and not rescue_on:
             return "full"
+        if len(enabled) == len(STRATEGY_NAMES):
+            return "all"
         return "+".join(enabled)

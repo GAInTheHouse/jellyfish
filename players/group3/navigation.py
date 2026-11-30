@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from itertools import product
-from math import ceil, cos, hypot, pi, sin, sqrt
+from math import atan2, ceil, cos, hypot, inf, pi, sin, sqrt
 
 from core import constants
 
@@ -44,6 +44,10 @@ MAXIMUM_LOITER_EXCURSION_KM = 50.0
 COMB_MAIN_LEG_DAYS = 25  # 25 days at the surface = one 1000 km sweep
 COMB_LANE_SPACING_KM = 333.0
 MAXIMUM_COMB_SECONDARY_DAYS = 60
+# How far outside the predator a one-way route should pass.
+GRAZE_MARGIN_KM = 20.0
+# A sideways current slower than this is not worth a jog.
+MINIMUM_JOG_SPEED_KM_PER_DAY = 1.0
 
 
 # ------------------------------------------------------------ torus geometry
@@ -520,6 +524,177 @@ def depth_best_aligned(velocities: list[Point], direction: Point) -> int:
     return max(
         range(len(velocities)), key=lambda index: dot(velocities[index], direction)
     )
+
+
+def days_to_leave_disk(
+    offset_from_center: Point, velocity: Point, radius: float = ZONE_RADIUS
+) -> float | None:
+    """Days for a jellyfish inside the disk to reach the rim along ``velocity``.
+
+    ``offset_from_center`` is the vector from the center to the jellyfish.
+    Already outside the disk is 0 days. A velocity that never reaches the rim
+    returns None.
+    """
+    along_x, along_y = offset_from_center
+    velocity_x, velocity_y = velocity
+    distance_squared = along_x * along_x + along_y * along_y
+    radius_squared = radius * radius
+    if distance_squared >= radius_squared:
+        return 0.0
+    speed_squared = velocity_x * velocity_x + velocity_y * velocity_y
+    if speed_squared < 1e-12:
+        return None
+    twice_alignment = 2.0 * (along_x * velocity_x + along_y * velocity_y)
+    inside = distance_squared - radius_squared
+    discriminant = twice_alignment * twice_alignment - 4.0 * speed_squared * inside
+    if discriminant < 0.0:
+        return None
+    root = sqrt(discriminant)
+    # Inside the disk the roots have opposite signs. The positive one is the exit.
+    days = (-twice_alignment + root) / (2.0 * speed_squared)
+    if days < 0.0:
+        days = (-twice_alignment - root) / (2.0 * speed_squared)
+    if days < 0.0:
+        return None
+    return days
+
+
+def depth_fastest_exit(
+    velocities: list[Point],
+    offset_from_center: Point,
+    radius: float = ZONE_RADIUS,
+) -> int | None:
+    """Depth that reaches the outside of the disk in the fewest days.
+
+    Ties go to the faster current. None when no velocity can leave.
+    """
+    best_index: int | None = None
+    best_days = inf
+    best_speed = -1.0
+    for index, velocity in enumerate(velocities):
+        days = days_to_leave_disk(offset_from_center, velocity, radius)
+        if days is None:
+            continue
+        speed = hypot(*velocity)
+        if days < best_days - 1e-9 or (
+            abs(days - best_days) <= 1e-9 and speed > best_speed
+        ):
+            best_index, best_days, best_speed = index, days, speed
+    return best_index
+
+
+def depth_fastest(velocities: list[Point]) -> int:
+    """Depth with the greatest speed. Used when the predator center is unknown."""
+    return max(range(len(velocities)), key=lambda index: hypot(*velocities[index]))
+
+
+def velocities_share_half_plane(velocities: list[Point]) -> bool:
+    """True when every current points into some common half-plane.
+
+    The jellyfish then cannot hover and cannot turn around: every route
+    eventually follows the same road.
+    """
+    angles = [
+        atan2(velocity[1], velocity[0])
+        for velocity in velocities
+        if hypot(*velocity) > 1e-9
+    ]
+    if len(angles) < 2:
+        return True
+    angles.sort()
+    gaps = [angles[index + 1] - angles[index] for index in range(len(angles) - 1)]
+    gaps.append(angles[0] + 2.0 * pi - angles[-1])
+    return max(gaps) > pi - 1e-6
+
+
+def depth_to_clear_disk(
+    velocities: list[Point],
+    predator_offset: Point,
+    track_direction: Point,
+    radius: float = ZONE_RADIUS,
+    margin: float = GRAZE_MARGIN_KM,
+) -> int | None:
+    """Sideways depth that slides a one-way track out to the predator rim.
+
+    ``predator_offset`` is the vector from the jellyfish to the predator
+    center. ``track_direction`` is the road the jellyfish will actually ride.
+    None when the track already misses by ``margin``, the disk is behind the
+    jellyfish, or no current moves sideways fast enough to help.
+    """
+    length = hypot(*track_direction)
+    if length < 1e-9:
+        return None
+    unit_x = track_direction[0] / length
+    unit_y = track_direction[1] / length
+    ahead = predator_offset[0] * unit_x + predator_offset[1] * unit_y
+    if ahead <= 0.0:
+        return None
+    perpendicular_x = predator_offset[0] - ahead * unit_x
+    perpendicular_y = predator_offset[1] - ahead * unit_y
+    miss = hypot(perpendicular_x, perpendicular_y)
+    if miss >= radius + margin:
+        return None
+    if miss < 1e-6:
+        away = (-unit_y, unit_x)
+    else:
+        away = (-perpendicular_x / miss, -perpendicular_y / miss)
+    best_index: int | None = None
+    best_gain = MINIMUM_JOG_SPEED_KM_PER_DAY
+    for index, velocity in enumerate(velocities):
+        gain = dot(velocity, away)
+        if gain > best_gain:
+            best_index, best_gain = index, gain
+    return best_index
+
+
+def safe_hold_days(
+    zone_offset: Point,
+    predator_offset: Point | None,
+    velocity: Point,
+    horizon_days: int = 90,
+) -> int:
+    """Future days that start inside the zone and outside the predator.
+
+    Offsets are vectors from the jellyfish to each center. The count stops at
+    the first day that leaves the zone or enters the predator. Today is not
+    counted: the engine has already sensed it.
+    """
+    safe_days = 0
+    for day in range(1, horizon_days + 1):
+        moved_x = day * velocity[0]
+        moved_y = day * velocity[1]
+        in_zone = (
+            hypot(moved_x - zone_offset[0], moved_y - zone_offset[1]) <= ZONE_RADIUS
+        )
+        in_predator = predator_offset is not None and (
+            hypot(moved_x - predator_offset[0], moved_y - predator_offset[1])
+            <= ZONE_RADIUS
+        )
+        if in_zone and not in_predator:
+            safe_days += 1
+            continue
+        break
+    return safe_days
+
+
+def depth_longest_safe_hold(
+    velocities: list[Point],
+    zone_offset: Point,
+    predator_offset: Point | None,
+) -> tuple[int, int]:
+    """Depth that can wait the longest without entering the predator.
+
+    Ties go to the slower current, so a safe wait also lingers to eat.
+    """
+    best_index = len(velocities) - 1
+    best_days = -1
+    best_speed = inf
+    for index, velocity in enumerate(velocities):
+        days = safe_hold_days(zone_offset, predator_offset, velocity)
+        speed = hypot(*velocity)
+        if days > best_days or (days == best_days and speed < best_speed):
+            best_index, best_days, best_speed = index, days, speed
+    return best_index, best_days
 
 
 def safe_anchor(

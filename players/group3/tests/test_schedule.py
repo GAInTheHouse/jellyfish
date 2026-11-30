@@ -47,7 +47,13 @@ def test_shipped_default_is_season_and_predator():
     assert shipped.label() == "season+predator"
     assert shipped.season and shipped.predator
     assert not shipped.stagger and not shipped.linalg
+    assert not any(
+        getattr(shipped, name) for name in ("sprint", "clear", "rim", "park")
+    )
     assert Strategies.resolve("full").label() == "full"
+    assert (
+        Strategies.resolve("sprint+clear+rim+park").label() == "sprint+clear+rim+park"
+    )
 
 
 def test_feeding_departure_aims_at_the_start_of_summer():
