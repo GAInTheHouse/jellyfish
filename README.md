@@ -123,6 +123,15 @@ Your class also has `self.memory_size`, `self.lifetime_days` and
 `self.rng` (a seeded `random.Random`; use it instead of `random` so runs
 are reproducible).
 
+### Keep `act` fast
+
+`act` runs once per jellyfish per day, so a successful strategy with
+thousands of jellyfish calls it millions of times. Slow `act` code is the
+main cause of GUI lag at large populations. The `time(s)` column in the
+results table shows how long your code took. Avoid loops, logging and
+building large objects inside `act`, and test your player with large
+populations, e.g. `-J 1000`.
+
 ---
 
 ## Rules as implemented

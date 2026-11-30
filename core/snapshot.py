@@ -1,15 +1,19 @@
-from dataclasses import dataclass
+from typing import NamedTuple
 
 from core.depth import Depth
 from core.seasons import Season
 
 
-@dataclass(frozen=True)
-class JellyfishSnapshot:
+class JellyfishSnapshot(NamedTuple):
     """Everything a single jellyfish can sense at the start of a day.
 
     This is the ONLY information your player gets. Notably, jellyfish do NOT
     know their (x, y) position or where the zones are.
+
+    Read fields as attributes (`snapshot.depth`). The snapshot itself is
+    read-only; only `snapshot.memory` may be changed (in place). It is a
+    NamedTuple rather than a dataclass because one is built for every
+    jellyfish every day, and NamedTuples are about 3x cheaper to create.
     """
 
     # calendar
