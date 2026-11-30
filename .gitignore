@@ -17,3 +17,7 @@ wheels/
 *.log
 *.out
 *.toc
+
+# group 4's own testing script
+benchmark.py
+benchmark_results.json

@@ -1,309 +1,544 @@
+from math import cos, sin, hypot, floor, tau
+
 from core.action import Action
+from core.constants import OCEAN_SIZE, ZONE_RADIUS
 from core.depth import Depth
 from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
 
 
+_CELL = OCEAN_SIZE / 256
+_RADIUS = ZONE_RADIUS / _CELL
+
+_FOOD = 2
+_BREEDING = 4
+_PREDATOR = 6
+
+_DEPTHS = tuple(Depth)
+_SEARCH_DEPTHS = (
+    Depth.SURFACE,
+    Depth.SHALLOW,
+    Depth.MEDIUM,
+)
+
+_SECTORS = 15
+
+
+def _wrap(x):
+    return (x + 128) % 256 - 128
+
+
+def _distance_sq(a, b):
+    return _wrap(a[0] - b[0]) ** 2 + _wrap(a[1] - b[1]) ** 2
+
+
+def _read_site(memory, offset):
+    x, y = memory[offset], memory[offset + 1]
+
+    if x == 0 and y == 0:
+        return None
+
+    return x - 128, y - 128
+
+
+def _write_site(memory, offset, point):
+    x = (128 + round(point[0])) % 256
+    y = (128 + round(point[1])) % 256
+
+    # Reserve two zero bytes for an unknown location.
+    if x == 0 and y == 0:
+        x = 1
+
+    memory[offset] = x
+    memory[offset + 1] = y
+
+
+def _forget_site(memory, offset):
+    memory[offset] = 0
+    memory[offset + 1] = 0
+
+
 class Player4(Player):
-    """Group 4's jellyfish.
+    """Eight-byte adaptive navigation strategy."""
 
-    Called once per living jellyfish per day. Read what the jellyfish senses
-    from `snapshot`, update `snapshot.memory` in place if you want to
-    remember something, and return an Action choosing today's depth.
+    # -----------------------------------------------------
+    # Current estimation
+    # -----------------------------------------------------
 
-    Do not keep per-jellyfish state on `self`: memory is the only memory.
-    """
+    def _observe_currents(self, s):
+        """Store each current heading using four bits."""
 
-    # Header stored in the jellyfish's bytearray.  Positions are quantized to
-    # whole kilometres and represented as signed 16-bit values.  The ocean is
-    # a 1000 km torus, so this is more than enough precision for a first map.
-    _X = 0
-    _Y = 2
-    _LAST_DX = 4  # signed velocity, tenths of a km/day
-    _LAST_DY = 6
-    _BIRTH_DAY = 8
-    _BIRTH_YEAR = 9
-    _MAGIC = 10
-    _HEADER_SIZE = 11
-    _COUNTERS = 11
-    _PREV_FLAGS = 14
-    _SAMPLE_COUNTS = 17
-    _SAMPLES = 20
-    _CENTERS = 56
-    _CENTER_MASK = 68
-    _VELOCITIES = 70
+        sector = (round(s.heading * _SECTORS / 360) % _SECTORS) + 1
 
-    @staticmethod
-    def _read_i16(memory: bytearray, offset: int) -> int:
-        value = memory[offset] | (memory[offset + 1] << 8)
-        return value - 65536 if value >= 32768 else value
+        slot, half = divmod(int(s.depth), 2)
+        shift = half * 4
 
-    @staticmethod
-    def _write_i16(memory: bytearray, offset: int, value: int) -> None:
-        value %= 65536
-        memory[offset] = value & 0xFF
-        memory[offset + 1] = (value >> 8) & 0xFF
+        s.memory[slot] = (s.memory[slot] & ~(15 << shift)) | (sector << shift)
 
-    @staticmethod
-    def _wrap(value: int) -> int:
-        """Keep an estimated coordinate in the 1000 km torus."""
-        value %= 1000
-        return value - 1000 if value >= 500 else value
-
-    @classmethod
-    def _record_boundary(cls, memory: bytearray, zone: int, x: int, y: int) -> None:
-        count = memory[cls._SAMPLE_COUNTS + zone]
-        if count >= 3:
-            return
-        offset = cls._SAMPLES + (zone * 3 + count) * 4
-        cls._write_i16(memory, offset, x)
-        cls._write_i16(memory, offset + 2, y)
-        memory[cls._SAMPLE_COUNTS + zone] = count + 1
-
-        if count != 2:
-            return
-        p = []
-        for i in range(3):
-            base = cls._SAMPLES + (zone * 3 + i) * 4
-            p.append((cls._read_i16(memory, base), cls._read_i16(memory, base + 2)))
-        (x1, y1), (x2, y2), (x3, y3) = p
-        d = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
-        if d == 0:
-            return
-        ux = (
-            (x1 * x1 + y1 * y1) * (y2 - y3)
-            + (x2 * x2 + y2 * y2) * (y3 - y1)
-            + (x3 * x3 + y3 * y3) * (y1 - y2)
-        ) / d
-        uy = (
-            (x1 * x1 + y1 * y1) * (x3 - x2)
-            + (x2 * x2 + y2 * y2) * (x1 - x3)
-            + (x3 * x3 + y3 * y3) * (x2 - x1)
-        ) / d
-        center = cls._CENTERS + zone * 4
-        cls._write_i16(memory, center, round(cls._wrap(round(ux))))
-        cls._write_i16(memory, center + 2, round(cls._wrap(round(uy))))
-        memory[cls._CENTER_MASK] |= 1 << zone
-
-    @classmethod
-    def _best_route_depth(
-        cls, memory: bytearray, current: Depth, tx: int, ty: int
-    ) -> Depth:
-        best = current
-        best_score = float("-inf")
-        for value in Depth:
-            base = cls._VELOCITIES + value.value * 4
-            dx = cls._read_i16(memory, base) / 10
-            dy = cls._read_i16(memory, base + 2) / 10
-            if dx == 0 and dy == 0:
-                continue
-            score = dx * tx + dy * ty
-            if score > best_score:
-                best_score, best = score, value
-        return best
-
-    @classmethod
-    def _best_stay_depth(
-        cls, memory: bytearray, current: Depth, tx: int, ty: int
-    ) -> Depth:
-        """Choose the known current that leaves us closest to a zone center."""
-        best = current
-        best_distance = float("inf")
-        for value in Depth:
-            base = cls._VELOCITIES + value.value * 4
-            dx = cls._read_i16(memory, base) / 10
-            dy = cls._read_i16(memory, base + 2) / 10
-            if dx == 0 and dy == 0:
-                continue
-            distance = (tx - dx) ** 2 + (ty - dy) ** 2
-            if distance < best_distance:
-                best_distance, best = distance, value
-        return best
-
-    @classmethod
-    def _route_depth(
-        cls, memory: bytearray, current: Depth, x: int, y: int, zone: int
-    ) -> Depth | None:
-        """Route to a mapped center, including reverse/backtracking currents."""
-        if not (memory[cls._CENTER_MASK] & (1 << zone)):
-            return None
-        center = cls._CENTERS + zone * 4
-        cx = cls._read_i16(memory, center)
-        cy = cls._read_i16(memory, center + 2)
-        tx = ((cx - x + 500) % 1000) - 500
-        ty = ((cy - y + 500) % 1000) - 500
-        if tx * tx + ty * ty < 80 * 80:
-            return cls._best_stay_depth(memory, current, tx, ty)
-        return cls._best_route_depth(memory, current, tx, ty)
-
-    @classmethod
-    def _center_delta(
-        cls, memory: bytearray, x: int, y: int, zone: int
-    ) -> tuple[int, int] | None:
-        if not (memory[cls._CENTER_MASK] & (1 << zone)):
-            return None
-        center = cls._CENTERS + zone * 4
-        cx = cls._read_i16(memory, center)
-        cy = cls._read_i16(memory, center + 2)
-        return ((cx - x + 500) % 1000 - 500, (cy - y + 500) % 1000 - 500)
-
-    @classmethod
-    def _localized_depth(cls, memory: bytearray) -> Depth:
-        """Sweep nearby currents after reaching an unconfirmed center."""
-        probe = memory[15] % 4
-        memory[15] = (probe + 1) % 4
-        return Depth(probe)
-
-    @classmethod
-    def _mapping_depth(
-        cls,
-        memory: bytearray,
-        current: Depth,
-        x: int,
-        y: int,
-        zone: int,
-        inside: bool,
-    ) -> Depth:
-        """Collect three crossings without wandering away from the zone."""
-        count = memory[cls._SAMPLE_COUNTS + zone]
-        if inside:
-            # Leave promptly so the next crossing is an exit point.
-            return Depth.SURFACE
-        if count:
-            # After an exit, deliberately backtrack toward the latest border
-            # point. The resulting re-entry supplies a third, distinct sample.
-            base = cls._SAMPLES + (zone * 3 + count - 1) * 4
-            bx = cls._read_i16(memory, base)
-            by = cls._read_i16(memory, base + 2)
-            tx = ((bx - x + 500) % 1000) - 500
-            ty = ((by - y + 500) % 1000) - 500
-            return cls._best_route_depth(memory, current, tx, ty)
-        return Depth.SHALLOW
-
-    def act(self, snapshot: JellyfishSnapshot) -> Action:
-        memory = snapshot.memory
-
-        # The normal tournament configuration has 1024 bytes.  This fallback
-        # keeps the player valid if it is compared with the default 8-byte run.
-        if len(memory) < self._HEADER_SIZE:
-            if snapshot.in_predator_zone:
-                return Action(Depth.SURFACE, eat=False, reproduce=False)
-            if snapshot.season == Season.SUMMER and snapshot.in_feeding_zone:
-                return Action(Depth.DEEP)
-            if snapshot.season == Season.WINTER and snapshot.in_breeding_zone:
-                return Action(Depth.DEEP)
-            return Action(Depth.SHALLOW)
-
-        # A copied memory block belongs to a new jellyfish after birth.  The
-        # parent has written its current estimate into _X/_Y before making the
-        # child, so the child can use that position as its new local origin.
-        birth_day = snapshot.birth_day_of_year
-        birth_year = snapshot.birth_year
-        if (
-            memory[self._MAGIC] != 0xA4
-            or memory[self._BIRTH_DAY] != birth_day & 0xFF
-            or memory[self._BIRTH_YEAR] != birth_year & 0xFF
-        ):
-            # The inherited estimate is the child's birth location.  Reset
-            # only the local coordinates; inherited map/statistic bytes stay
-            # available for later extensions.
-            self._write_i16(memory, self._X, 0)
-            self._write_i16(memory, self._Y, 0)
-            memory[self._BIRTH_DAY] = birth_day & 0xFF
-            memory[self._BIRTH_YEAR] = birth_year & 0xFF
-            self._write_i16(memory, self._LAST_DX, round(snapshot.velocity[0] * 10))
-            self._write_i16(memory, self._LAST_DY, round(snapshot.velocity[1] * 10))
-            memory[self._MAGIC] = 0xA4
-            for i in range(self._PREV_FLAGS, self._CENTER_MASK + 1):
-                memory[i] = 0
-        else:
-            # The previous action's current carried the jellyfish between
-            # yesterday's and today's observations.
-            x = self._read_i16(memory, self._X)
-            y = self._read_i16(memory, self._Y)
-            dx = self._read_i16(memory, self._LAST_DX) / 10
-            dy = self._read_i16(memory, self._LAST_DY) / 10
-            self._write_i16(memory, self._X, self._wrap(x + round(dx)))
-            self._write_i16(memory, self._Y, self._wrap(y + round(dy)))
-
-        # Learn the vector for the current depth.  Later, once a destination
-        # is mapped, these vectors let us select among currents.
-        velocity_base = self._VELOCITIES + int(snapshot.depth) * 4
-        self._write_i16(memory, velocity_base, round(snapshot.velocity[0] * 10))
-        self._write_i16(memory, velocity_base + 2, round(snapshot.velocity[1] * 10))
-
-        flags = (
-            int(snapshot.in_feeding_zone)
-            | (int(snapshot.in_breeding_zone) << 1)
-            | (int(snapshot.in_predator_zone) << 2)
+        headings = (
+            s.memory[0] & 15,
+            s.memory[0] >> 4,
+            s.memory[1] & 15,
+            s.memory[1] >> 4,
         )
-        x = self._read_i16(memory, self._X)
-        y = self._read_i16(memory, self._Y)
-        old_flags = memory[self._PREV_FLAGS]
-        for zone in range(3):
-            bit = 1 << zone
-            if (flags & bit) != (old_flags & bit):
-                self._record_boundary(memory, zone, x, y)
-        memory[self._PREV_FLAGS] = flags
 
-        if snapshot.in_feeding_zone:
-            memory[self._COUNTERS] = min(255, memory[self._COUNTERS] + 1)
-        if snapshot.in_breeding_zone:
-            memory[self._COUNTERS + 1] = min(255, memory[self._COUNTERS + 1] + 1)
-        if snapshot.in_predator_zone:
-            memory[self._COUNTERS + 2] = min(255, memory[self._COUNTERS + 2] + 1)
+        currents = {}
 
-        # Choose the slow current when a zone is useful, and a faster one when
-        # searching.  Predator exposure takes priority over reproduction.
-        if snapshot.in_predator_zone:
-            depth = Depth.SURFACE
-            eat = False
-            reproduce = False
-        elif (
-            snapshot.season in (Season.SPRING, Season.SUMMER)
-            and snapshot.in_feeding_zone
+        for depth, heading in zip(_DEPTHS, headings):
+            if heading == 0:
+                continue
+
+            angle = tau * (heading - 1) / _SECTORS
+            speed = depth.speed / _CELL
+
+            currents[depth] = (
+                speed * sin(angle),
+                -speed * cos(angle),
+            )
+
+        # Use the exact velocity of our current depth.
+        currents[s.depth] = (
+            s.velocity[0] / _CELL,
+            s.velocity[1] / _CELL,
+        )
+
+        return currents
+
+    # -----------------------------------------------------
+    # Relative map and error correction
+    # -----------------------------------------------------
+
+    @staticmethod
+    def _correct_site(point, inside, vx, vy):
+        """Correct a location using observed zone membership."""
+
+        x, y = point
+        distance = hypot(x, y)
+
+        if inside and distance > _RADIUS:
+            # The estimated center must be closer.
+            scale = (0.95 * _RADIUS) / distance
+            return x * scale, y * scale
+
+        if not inside and distance < _RADIUS:
+            # The estimated center must be farther away.
+            if distance < 1:
+                # If we just exited, danger/food is probably
+                # behind our direction of movement.
+                x, y = -vx, -vy
+                distance = hypot(x, y)
+
+                if distance == 0:
+                    x, y, distance = 1, 0, 1
+
+            scale = (1.05 * _RADIUS) / distance
+            return x * scale, y * scale
+
+        return point
+
+    def _update_map(self, s, target):
+        """Keep all zone locations relative to our position."""
+
+        # Offspring inherit their parent's memory at the
+        # spawn location, before the parent's next drift.
+        first_turn = s.age_days == 0 or (
+            s.age_days == 1 and (s.birth_year, s.birth_day_of_year) != (1, 1)
+        )
+
+        vx, vy = (0.0, 0.0) if first_turn else s.velocity
+
+        vx /= _CELL
+        vy /= _CELL
+
+        # Unbiased stochastic rounding of displacement.
+        step_x = floor(vx + self.rng.random())
+        step_y = floor(vy + self.rng.random())
+
+        for offset, inside in (
+            (_FOOD, s.in_feeding_zone),
+            (_BREEDING, s.in_breeding_zone),
+            (_PREDATOR, s.in_predator_zone),
         ):
-            depth = self._route_depth(memory, snapshot.depth, x, y, 0) or Depth.DEEP
-            eat = snapshot.season == Season.SUMMER
-            reproduce = False
-        elif (
-            snapshot.season in (Season.FALL, Season.WINTER)
-            and snapshot.in_breeding_zone
-        ):
-            # Once breeding is found before winter, stop navigating. The
-            # slowest current gives the jellyfish the best chance of staying
-            # inside until the reproductive season begins.
-            depth = Depth.DEEP
-            eat = False
-            reproduce = snapshot.season == Season.WINTER
+            old = _read_site(s.memory, offset)
+
+            if old is None:
+                if inside:
+                    speed = hypot(vx, vy)
+
+                    # Initially estimate the center as being
+                    # slightly ahead of the entry location.
+                    inset = (0.4 if offset == _PREDATOR else 0.25) * _RADIUS
+
+                    if speed > 0:
+                        point = (
+                            vx * inset / speed,
+                            vy * inset / speed,
+                        )
+                    else:
+                        point = (0, 0)
+
+                    _write_site(s.memory, offset, point)
+
+                continue
+
+            # Update the zone's position relative to us.
+            x = _wrap(old[0] - step_x)
+            y = _wrap(old[1] - step_y)
+
+            distance = hypot(x, y)
+
+            # Arrived at a remembered destination, but it
+            # is not actually here. Rediscover it.
+            if not inside and offset == target and distance < 0.08 * _RADIUS:
+                _forget_site(s.memory, offset)
+                continue
+
+            # If we have found a safe part of a useful zone,
+            # prefer that location over a questionable center.
+            if (
+                inside
+                and offset != _PREDATOR
+                and not s.in_predator_zone
+                and distance > 0.8 * _RADIUS
+            ):
+                x *= 0.25
+                y *= 0.25
+
+            point = self._correct_site((x, y), inside, vx, vy)
+
+            _write_site(s.memory, offset, point)
+
+    # -----------------------------------------------------
+    # Predator avoidance
+    # -----------------------------------------------------
+
+    @staticmethod
+    def _risk(danger, point):
+        """Soft penalty for proximity to estimated danger."""
+
+        if danger is None:
+            return 0.0
+
+        distance = _distance_sq(danger, point)
+
+        return 4 * max(
+            0,
+            (1.05 * _RADIUS) ** 2 - distance,
+        )
+
+    def _safe_goal(self, goal, danger):
+        """Shift the destination away from overlapping danger."""
+
+        if danger is None:
+            return goal
+
+        dx = _wrap(goal[0] - danger[0])
+        dy = _wrap(goal[1] - danger[1])
+
+        separation = hypot(dx, dy)
+
+        if separation >= 1.5 * _RADIUS:
+            return goal
+
+        if separation == 0:
+            dx, dy = -danger[0], -danger[1]
+            separation = hypot(dx, dy)
+
+            if separation == 0:
+                dx, dy, separation = 1, 0, 1
+
+        shift = min(
+            0.65 * _RADIUS,
+            1.5 * _RADIUS - separation,
+        )
+
+        return (
+            _wrap(goal[0] + shift * dx / separation),
+            _wrap(goal[1] + shift * dy / separation),
+        )
+
+    @staticmethod
+    def _detour(goal, danger):
+        """Choose a waypoint if the direct route crosses danger."""
+
+        if danger is None:
+            return goal
+
+        gx, gy = goal
+        length_sq = gx * gx + gy * gy
+
+        if length_sq == 0:
+            return goal
+
+        # Select the predator zone's torus image nearest
+        # the midpoint of our planned displacement.
+        px = gx / 2 + _wrap(danger[0] - gx / 2)
+        py = gy / 2 + _wrap(danger[1] - gy / 2)
+
+        projection = (px * gx + py * gy) / length_sq
+
+        if not 0 < projection < 1:
+            return goal
+
+        perpendicular_distance = hypot(
+            px - projection * gx,
+            py - projection * gy,
+        )
+
+        if perpendicular_distance > 1.15 * _RADIUS:
+            return goal
+
+        # Generate two possible waypoints around danger.
+        length = hypot(gx, gy)
+        nx, ny = -gy / length, gx / length
+
+        offset = 1.4 * _RADIUS
+
+        candidates = [
+            (
+                _wrap(px + offset * nx),
+                _wrap(py + offset * ny),
+            ),
+            (
+                _wrap(px - offset * nx),
+                _wrap(py - offset * ny),
+            ),
+        ]
+
+        # Choose the shorter estimated total detour.
+        return min(
+            candidates,
+            key=lambda p: (
+                hypot(*p)
+                + hypot(
+                    _wrap(gx - p[0]),
+                    _wrap(gy - p[1]),
+                )
+            ),
+        )
+
+    def _escape(self, currents, danger):
+        """Escape using direction rather than speed alone."""
+
+        if danger is None or not currents:
+            return Depth.SURFACE
+
+        return max(
+            currents,
+            key=lambda depth: (
+                _distance_sq(
+                    danger,
+                    (
+                        3 * currents[depth][0],
+                        3 * currents[depth][1],
+                    ),
+                )
+                + _distance_sq(danger, currents[depth])
+            ),
+        )
+
+    # -----------------------------------------------------
+    # Navigation
+    # -----------------------------------------------------
+
+    def _travel(self, goal, danger, currents):
+        """Evaluate short routes involving up to two currents."""
+
+        initial_distance = _distance_sq(goal, (0, 0))
+
+        if initial_distance < (0.5 * _RADIUS) ** 2:
+            horizons = (2, 8, 24)
         else:
-            # Prepare during the preceding season: reach feeding before
-            # summer begins, and reach breeding before winter begins.
-            target_zone = 0 if snapshot.season in (Season.SPRING, Season.SUMMER) else 1
-            depth = self._route_depth(memory, snapshot.depth, x, y, target_zone)
-            if depth is None:
-                # Before a center is known, rotate through currents so we
-                # learn every heading and can later retrace a useful route.
-                probe = memory[15] % 4
-                depth = Depth(probe)
-                memory[15] = (probe + 1) % 4
-            eat = snapshot.season == Season.SUMMER and snapshot.in_feeding_zone
-            reproduce = snapshot.season == Season.WINTER and snapshot.in_breeding_zone
+            horizons = (8, 24)
 
-        # Store today's chosen current.  Reproduction copies this value too,
-        # which gives the child a sensible initial movement convention.
-        # Save the actual velocity, not just the depth: different depths can
-        # have different headings, and the next call only exposes today's
-        # heading.
-        # Use the learned vector for the selected depth when available;
-        # otherwise use today's observed vector as the initial estimate.
-        selected_base = self._VELOCITIES + int(depth) * 4
-        next_dx = self._read_i16(memory, selected_base)
-        next_dy = self._read_i16(memory, selected_base + 2)
-        if next_dx == 0 and next_dy == 0:
-            next_dx = round(snapshot.velocity[0] * 10)
-            next_dy = round(snapshot.velocity[1] * 10)
-        self._write_i16(memory, self._LAST_DX, next_dx)
-        self._write_i16(memory, self._LAST_DY, next_dy)
-        return Action(depth=depth, eat=eat, reproduce=reproduce)
+        for days in horizons:
+            best_depth = None
+            best_score = initial_distance
+
+            for first, (vx, vy) in currents.items():
+                # First leg.
+                mid = (
+                    _wrap(days * vx),
+                    _wrap(days * vy),
+                )
+
+                first_risk = (
+                    self._risk(danger, (vx, vy))
+                    + self._risk(
+                        danger,
+                        (days * vx / 2, days * vy / 2),
+                    )
+                    + self._risk(danger, mid)
+                )
+
+                first_distance = _distance_sq(goal, mid)
+
+                # A single-current route is also valid.
+                best_endpoint = first_distance + self._risk(danger, mid)
+
+                for wx, wy in currents.values():
+                    # Optional second leg at another depth.
+                    end = (
+                        _wrap(mid[0] + days * wx),
+                        _wrap(mid[1] + days * wy),
+                    )
+
+                    second_mid = (
+                        _wrap(mid[0] + days * wx / 2),
+                        _wrap(mid[1] + days * wy / 2),
+                    )
+
+                    score = (
+                        _distance_sq(goal, end)
+                        + self._risk(danger, second_mid)
+                        + self._risk(danger, end)
+                    )
+
+                    best_endpoint = min(best_endpoint, score)
+
+                # Reward routes that improve both immediate
+                # and longer-term positioning.
+                score = 0.8 * best_endpoint + 0.2 * first_distance + first_risk
+
+                if score < best_score:
+                    best_score = score
+                    best_depth = first
+
+            if best_depth is not None:
+                return best_depth
+
+        # No promising route found.
+        return None
+
+    def _hold(self, goal, danger, currents):
+        """Stay in a useful zone while avoiding predator drift."""
+
+        if not currents:
+            return Depth.DEEP
+
+        return min(
+            currents,
+            key=lambda depth: (
+                _distance_sq(goal, currents[depth])
+                + self._risk(danger, currents[depth])
+                + 0.05 * hypot(*currents[depth]) ** 2
+            ),
+        )
+
+    # -----------------------------------------------------
+    # Exploration
+    # -----------------------------------------------------
+
+    def _explore(self, s, currents, danger):
+        """Ride currents for sustained periods with randomness."""
+
+        candidates = [
+            depth
+            for depth in _SEARCH_DEPTHS
+            if (depth not in currents or self._risk(danger, currents[depth]) == 0)
+        ]
+
+        if not candidates:
+            # All faster currents appear dangerous.
+            if currents:
+                return min(
+                    currents,
+                    key=lambda d: self._risk(danger, currents[d]),
+                )
+
+            return Depth.SURFACE
+
+        if s.depth not in candidates or self.rng.randrange(12) == 0:
+            return self.rng.choice(candidates)
+
+        return s.depth
+
+    # -----------------------------------------------------
+    # Small-memory fallback
+    # -----------------------------------------------------
+
+    def _simple(self, s, inside):
+        if s.in_predator_zone:
+            return Depth.SURFACE
+
+        if inside:
+            return Depth.DEEP
+
+        if s.depth == Depth.DEEP or self.rng.randrange(12) == 0:
+            return self.rng.choice(_SEARCH_DEPTHS)
+
+        return s.depth
+
+    # -----------------------------------------------------
+    # Main policy
+    # -----------------------------------------------------
+
+    def act(self, s: JellyfishSnapshot) -> Action:
+        # Only seek breeding when reproduction is useful.
+        breeding = (
+            s.season in (Season.FALL, Season.WINTER) and s.reproduction_capacity > 0
+        )
+
+        target = _BREEDING if breeding else _FOOD
+
+        inside = s.in_breeding_zone if breeding else s.in_feeding_zone
+
+        eat = s.season == Season.SUMMER and s.in_feeding_zone
+
+        reproduce = (
+            s.season == Season.WINTER
+            and s.in_breeding_zone
+            and s.reproduction_capacity > 0
+        )
+
+        def action(depth):
+            return Action(
+                depth=depth,
+                eat=eat,
+                reproduce=reproduce,
+            )
+
+        # Full strategy requires only eight bytes.
+        if len(s.memory) < 8:
+            return action(self._simple(s, inside))
+
+        # Learn currents and update our relative map.
+        currents = self._observe_currents(s)
+        self._update_map(s, target)
+
+        danger = _read_site(s.memory, _PREDATOR)
+        goal = _read_site(s.memory, target)
+
+        # Predator escape takes priority over navigation.
+        if s.in_predator_zone:
+            return action(self._escape(currents, danger))
+
+        # Learn all four current directions.
+        for depth in _DEPTHS:
+            if depth not in currents:
+                return action(depth)
+
+        # No known destination: explore.
+        if goal is None:
+            return action(self._explore(s, currents, danger))
+
+        safe_goal = self._safe_goal(goal, danger)
+
+        # Already inside the desired zone.
+        if inside:
+            return action(self._hold(safe_goal, danger, currents))
+
+        # Avoid getting stuck at an inaccurate safe waypoint.
+        if hypot(*safe_goal) < 0.08 * _RADIUS:
+            safe_goal = goal
+
+        # Route around predator zones when possible.
+        waypoint = self._detour(safe_goal, danger)
+
+        depth = self._travel(waypoint, danger, currents)
+
+        if depth is None:
+            depth = self._explore(s, currents, danger)
+
+        return action(depth)

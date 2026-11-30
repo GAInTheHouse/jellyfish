@@ -244,7 +244,98 @@ def test_plan_comb_caps_secondary_leg():
     assert sum(plan[1:]) == navigation.MAXIMUM_COMB_SECONDARY_DAYS
 
 
+def test_days_until_within_counts_the_rim_not_the_center():
+    velocities = velocities_for_headings([135, 315, 45, 225])
+    displacement = (420.0, 0.0)
+    plan = navigation.plan_travel(displacement, velocities, None)
+    assert plan is not None
+    entered = navigation.days_until_within(plan, velocities, displacement)
+    assert entered < navigation.plan_total_days(plan)
+    assert entered == 19
+
+
 def test_depth_index_for_plan_day_follows_depth_order():
     plan = [2, 0, 1, 3]
     depths = [navigation.depth_index_for_plan_day(plan, day) for day in range(6)]
     assert depths == [0, 0, 2, 3, 3, 3]
+
+
+# ------------------------------------------------ safe anchor and fleeing
+def test_safe_anchor_keeps_a_center_far_from_the_predator():
+    center = (0.0, 0.0)
+    assert navigation.safe_anchor(center, None) == center
+    # 300 km is past one radius plus the 50 km loiter margin.
+    assert navigation.safe_anchor(center, (300.0, 0.0)) == center
+
+
+def test_safe_anchor_steps_outside_an_overlapping_predator():
+    center = (0.0, 0.0)
+    predator = (80.0, 0.0)
+    anchor = navigation.safe_anchor(center, predator)
+    assert navigation.torus_distance(anchor, predator) > ZONE_RADIUS
+    assert navigation.torus_distance(anchor, center) < ZONE_RADIUS
+
+
+def test_safe_anchor_barely_moves_for_a_grazing_predator():
+    center = (0.0, 0.0)
+    # 380 km: the disks barely meet, and the center is outside the margin.
+    assert navigation.safe_anchor(center, (380.0, 0.0)) == center
+
+
+def test_depth_best_aligned_follows_the_outward_direction():
+    velocities = velocities_for_headings([90, 270, 0, 180])
+    assert navigation.depth_best_aligned(velocities, (1.0, 0.0)) == 0
+    # Unknown center: reverse an entry velocity that pointed west.
+    entry_velocity = velocities[1]
+    outward = (-entry_velocity[0], -entry_velocity[1])
+    assert navigation.depth_best_aligned(velocities, outward) == 0
+
+
+# ------------------------------------------------------ kernel loiter / fit
+def test_kernel_loiter_cancels_an_orthogonal_pair():
+    velocities = velocities_for_headings([0, 180, 90, 270])
+    plan = navigation.plan_loiter_kernel(velocities)
+    assert hypot(*navigation.plan_net_displacement(plan, velocities)) < 1e-2
+    position = (0.0, 0.0)
+    for day in range(navigation.plan_total_days(plan)):
+        depth_index = navigation.depth_index_for_plan_day(plan, day)
+        position = navigation.add_vectors(position, velocities[depth_index])
+        assert hypot(*position) <= navigation.MAXIMUM_LOITER_EXCURSION_KM + 1e-6
+
+
+def test_kernel_loiter_half_plane_rides_the_deep_current():
+    velocities = velocities_for_headings([0, 10, 20, 30])
+    assert navigation.plan_loiter_kernel(velocities) == [0, 0, 0, 1]
+
+
+def test_least_squares_center_recovers_a_known_circle():
+    center = (30.0, -40.0)
+    samples = []
+    for angle in (20, 80, 150, 230):
+        point = point_on_circle(center, angle)
+        inward = navigation.torus_displacement(point, center)
+        samples.append((point, inward))
+    estimated = navigation.estimate_zone_center_from_samples(samples)
+    assert estimated is not None
+    assert navigation.torus_distance(estimated, center) < 1.0
+
+
+def test_least_squares_center_recovers_a_wrapped_circle():
+    center = (480.0, -470.0)
+    samples = []
+    for angle in (10, 100, 190, 280):
+        point = navigation.wrap_point(point_on_circle(center, angle))
+        inward = navigation.torus_displacement(point, navigation.wrap_point(center))
+        samples.append((point, inward))
+    estimated = navigation.estimate_zone_center_from_samples(samples)
+    assert estimated is not None
+    assert navigation.torus_distance(estimated, navigation.wrap_point(center)) < 1.0
+
+
+def test_least_squares_center_rejects_a_short_chord():
+    center = (0.0, 0.0)
+    samples = [
+        (point_on_circle(center, 0), (-1.0, 0.0)),
+        (point_on_circle(center, 5), (-1.0, 0.0)),
+    ]
+    assert navigation.estimate_zone_center_from_samples(samples) is None
