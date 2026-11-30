@@ -23,6 +23,30 @@ from core.depth import Depth
 from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
+from players.group7 import grid
+from players.group7.bits import Layout
+from players.group7.geometry import RADIUS, Point, delta, dist, shift
+from players.group7.memory import State, Zone, load, quantize, store
+from players.group7.planner import (
+    MAPPED_ROUTE_MARGIN,
+    PRED_MARGIN,
+    ROUTE_MARGIN,
+    current_model,
+    hold,
+    hold_target,
+    search_points,
+    search_waypoint,
+    travel,
+)
+
+REACHED = 30.0  # km: close enough to a search waypoint
+TOLERANCE_STEPS = 2  # position quantization steps of slack in refine_centers
+FIRST_GUESS = 0.5 * RADIUS  # km: a zone's centre is guessed this far past its edge
+
+# Actions are immutable, so one per depth is built once and reused.
+ACTIONS = tuple(Action(depth) for depth in Depth)
+ZONES = tuple(Zone)
+
 
 SIZE = 1000.0
 HALF = SIZE / 2
@@ -71,6 +95,10 @@ NODE, DONE, LAST, SCORE, CYC_OK, PKIND, FLIP = range(7)
 FEED_Z, BREED_Z, PRED_Z = 0, 1, 2
 JOIN, EXPLORE, PROBE, CHASE = 1, 2, 3, 4  # plan kinds
 
+def ahead(pos: Point, vel, km: float) -> Point:
+    """The point km further along our direction of travel."""
+    speed = hypot(*vel)
+    return shift(pos, vel, km / speed) if speed > 1e-9 else pos
 
 # ---- geometry -------------------------------------------------------------
 def td(a, b):
