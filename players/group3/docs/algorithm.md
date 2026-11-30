@@ -154,7 +154,7 @@ Each item: **Q** = the question / unspecified detail, **Default** = what will be
 
 # Iteration: season, predator, stagger, linear algebra, memory
 
-The shipped player is season and predator. Stagger and linear algebra stay off unless `GROUP3_STRATEGIES` names them (`baseline` is every switch off, `full` is every switch on). `players/group3/ablate.py` runs each switch alone and in stacks.
+The shipped player is season, predator, sprint, rim, and park. Stagger, linear algebra, and clear stay off unless `GROUP3_STRATEGIES` names them (`baseline` is every switch off, `full` is the original four). `players/group3/ablate.py` runs each original switch alone and in stacks.
 
 - **Season.** Leave the feeding zone on day `271 - days_until_the_zone - 5`, so the path enters the breeding disk just before winter, and leave the breeding zone the same way for day 91. The count is the day the planned path enters the disk, which is earlier than the day it reaches the center. A trip that cannot arrive before the season ends waits for next year. Travel stops on the day the target zone is sensed. Capacity still has to be at least 1, and breeding is only attempted in winter; an early arrival holds at the anchor through fall.
 - **Predator.** Loiter and travel aim at `safe_anchor`: the zone center when the predator is at least 250 km away, otherwise the far side of the zone disk. While holding that station inside the predator, ride the current most aligned with the outward direction (or the reverse of the entry velocity when the center is unknown). A comb or a trip that merely crosses the disk keeps its plan: reversing out and resuming the same leg walks straight back in.
