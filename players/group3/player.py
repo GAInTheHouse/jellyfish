@@ -78,7 +78,7 @@ class Player3(Player):
 
     def __init__(self, memory_size, lifetime_days, rng, strategies=None):
         super().__init__(memory_size, lifetime_days, rng)
-        # None reads GROUP3_STRATEGIES. Unset is the shipped pair: season and predator.
+        # None reads GROUP3_STRATEGIES. Unset is season, predator, sprint, rim, and park.
         self.strategies = Strategies.resolve(strategies)
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:

@@ -1,9 +1,10 @@
 """Named behavior switches for group 3.
 
-The player the graders run leaves for the season and loiters outside the
-predator. Stagger, the linear-algebra search, and the one-way-current rescues
-stay off unless named. Set ``GROUP3_STRATEGIES`` to ``baseline``, ``full``,
-or a comma-separated list (``season,predator,sprint``). An explicit argument
+The player the graders run leaves for the season, loiters outside the
+predator, and on a one-way ocean sprints the crossing, slides out to the rim,
+and waits only while the next day stays safe. Stagger, the linear-algebra
+search, and ``clear`` stay off unless named. Set ``GROUP3_STRATEGIES`` to
+``baseline``, ``full``, or a comma-separated list. An explicit argument
 always wins over the environment.
 """
 
@@ -29,13 +30,13 @@ class Strategies:
     stagger: bool = False
     linalg: bool = False
     # Leave the predator on the current that exits soonest, search included.
-    sprint: bool = False
+    sprint: bool = True
     # Do not end a trip while still inside the predator.
     clear: bool = False
     # On a one-way ocean, slide the route out to the predator's rim.
-    rim: bool = False
+    rim: bool = True
     # On a one-way ocean, wait only while the next day stays out of the predator.
-    park: bool = False
+    park: bool = True
 
     @classmethod
     def from_names(cls, names: set[str]) -> Strategies:
@@ -43,7 +44,7 @@ class Strategies:
 
     @classmethod
     def resolve(cls, explicit: Strategies | str | None = None) -> Strategies:
-        """Resolve a switch set. ``None`` reads the environment, else the shipped pair."""
+        """Resolve a switch set. ``None`` reads the environment, else the shipped set."""
         if isinstance(explicit, Strategies):
             return explicit
         if explicit is None:
@@ -54,8 +55,17 @@ class Strategies:
         if text in ("", "baseline", "none", "off"):
             return cls.from_names(set())
         if text == "full":
-            # The original four. The rescues stay off so older comparisons hold.
-            return cls(season=True, predator=True, stagger=True, linalg=True)
+            # The original four. Named explicitly so the shipped rescues stay off.
+            return cls(
+                season=True,
+                predator=True,
+                stagger=True,
+                linalg=True,
+                sprint=False,
+                clear=False,
+                rim=False,
+                park=False,
+            )
         if text in ("all", "on"):
             return cls(**{name: True for name in STRATEGY_NAMES})
         names = {
