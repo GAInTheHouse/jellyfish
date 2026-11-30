@@ -20,7 +20,7 @@ class Player4(Player):
     # a 1000 km torus, so this is more than enough precision for a first map.
     _X = 0
     _Y = 2
-    _LAST_DX = 4       # signed velocity, tenths of a km/day
+    _LAST_DX = 4  # signed velocity, tenths of a km/day
     _LAST_DY = 6
     _BIRTH_DAY = 8
     _BIRTH_YEAR = 9
@@ -71,19 +71,25 @@ class Player4(Player):
         d = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
         if d == 0:
             return
-        ux = ((x1 * x1 + y1 * y1) * (y2 - y3)
-              + (x2 * x2 + y2 * y2) * (y3 - y1)
-              + (x3 * x3 + y3 * y3) * (y1 - y2)) / d
-        uy = ((x1 * x1 + y1 * y1) * (x3 - x2)
-              + (x2 * x2 + y2 * y2) * (x1 - x3)
-              + (x3 * x3 + y3 * y3) * (x2 - x1)) / d
+        ux = (
+            (x1 * x1 + y1 * y1) * (y2 - y3)
+            + (x2 * x2 + y2 * y2) * (y3 - y1)
+            + (x3 * x3 + y3 * y3) * (y1 - y2)
+        ) / d
+        uy = (
+            (x1 * x1 + y1 * y1) * (x3 - x2)
+            + (x2 * x2 + y2 * y2) * (x1 - x3)
+            + (x3 * x3 + y3 * y3) * (x2 - x1)
+        ) / d
         center = cls._CENTERS + zone * 4
         cls._write_i16(memory, center, round(cls._wrap(round(ux))))
         cls._write_i16(memory, center + 2, round(cls._wrap(round(uy))))
         memory[cls._CENTER_MASK] |= 1 << zone
 
     @classmethod
-    def _best_route_depth(cls, memory: bytearray, current: Depth, tx: int, ty: int) -> Depth:
+    def _best_route_depth(
+        cls, memory: bytearray, current: Depth, tx: int, ty: int
+    ) -> Depth:
         best = current
         best_score = float("-inf")
         for value in Depth:
@@ -98,7 +104,9 @@ class Player4(Player):
         return best
 
     @classmethod
-    def _best_stay_depth(cls, memory: bytearray, current: Depth, tx: int, ty: int) -> Depth:
+    def _best_stay_depth(
+        cls, memory: bytearray, current: Depth, tx: int, ty: int
+    ) -> Depth:
         """Choose the known current that leaves us closest to a zone center."""
         best = current
         best_distance = float("inf")
@@ -130,7 +138,9 @@ class Player4(Player):
         return cls._best_route_depth(memory, current, tx, ty)
 
     @classmethod
-    def _center_delta(cls, memory: bytearray, x: int, y: int, zone: int) -> tuple[int, int] | None:
+    def _center_delta(
+        cls, memory: bytearray, x: int, y: int, zone: int
+    ) -> tuple[int, int] | None:
         if not (memory[cls._CENTER_MASK] & (1 << zone)):
             return None
         center = cls._CENTERS + zone * 4
@@ -147,8 +157,13 @@ class Player4(Player):
 
     @classmethod
     def _mapping_depth(
-        cls, memory: bytearray, current: Depth, x: int, y: int,
-        zone: int, inside: bool,
+        cls,
+        memory: bytearray,
+        current: Depth,
+        x: int,
+        y: int,
+        zone: int,
+        inside: bool,
     ) -> Depth:
         """Collect three crossings without wandering away from the zone."""
         count = memory[cls._SAMPLE_COUNTS + zone]
@@ -245,11 +260,17 @@ class Player4(Player):
             depth = Depth.SURFACE
             eat = False
             reproduce = False
-        elif snapshot.season in (Season.SPRING, Season.SUMMER) and snapshot.in_feeding_zone:
+        elif (
+            snapshot.season in (Season.SPRING, Season.SUMMER)
+            and snapshot.in_feeding_zone
+        ):
             depth = self._route_depth(memory, snapshot.depth, x, y, 0) or Depth.DEEP
             eat = snapshot.season == Season.SUMMER
             reproduce = False
-        elif snapshot.season in (Season.FALL, Season.WINTER) and snapshot.in_breeding_zone:
+        elif (
+            snapshot.season in (Season.FALL, Season.WINTER)
+            and snapshot.in_breeding_zone
+        ):
             # Once breeding is found before winter, stop navigating. The
             # slowest current gives the jellyfish the best chance of staying
             # inside until the reproductive season begins.
