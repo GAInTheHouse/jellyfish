@@ -1,0 +1,34 @@
+run: uv run main.py --players 10 -J 20 -S 205 -T 1800 -M 64 --seed 2 --max_population 10000000
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 10          551    591     965    434     0     1353         -    0.325
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 9           186    191     208     42     0        -         -    4.073
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 8          5370   5370    6043    693     0      993      1712  274.083
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 7          1859   1859    1847      8     0     1031         -   11.565
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 6            95    105     285    210     0        -         -    1.584
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 5          1926   1940    2169    263     0     1352         -   63.106
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 4          4024   4024    4084     80     0     1042      1713   92.386
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 3             0     20       3     23     0        -         -    1.145
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 2          1460   1460    1688    248     0     1363         -  110.895
+
+group           final   peak  births  eaten   old  10J day  100J day  time(s)
+Group 1          9453   9453    9781    348     0      991      1389   77.289
+
+
+
