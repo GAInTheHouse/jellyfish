@@ -1,4 +1,3 @@
-
 """
 Summer: be in the feeding zone. Winter: spawn in the breeding zone. In between,
 wait wherever it is safe and leave in time to arrive before the next deadline.
@@ -165,7 +164,10 @@ class Player8(Player):
                 if route.days + traits.margin < days_left:
                     return dwell(state.pos, state.feed, velocities, state.pred)
             return self._route(
-                state, breed, velocities, traits,
+                state,
+                breed,
+                velocities,
+                traits,
                 deadline=max(0, FIRST_WINTER_DAY - s.day_of_year - traits.margin),
             ).depth
 
@@ -182,11 +184,18 @@ class Player8(Player):
         if s.in_feeding_zone:
             return dwell(state.pos, state.feed, velocities, state.pred)
         return self._route(
-            state, state.feed, velocities, traits,
-            deadline=max(0, (FIRST_SUMMER_DAY - s.day_of_year) % DAYS_PER_YEAR - traits.margin),
+            state,
+            state.feed,
+            velocities,
+            traits,
+            deadline=max(
+                0, (FIRST_SUMMER_DAY - s.day_of_year) % DAYS_PER_YEAR - traits.margin
+            ),
         ).depth
 
-    def _route(self, state: State, center, velocities: Velocities, traits, deadline=None):
+    def _route(
+        self, state: State, center, velocities: Velocities, traits, deadline=None
+    ):
         """Route to a zone, aiming for whichever part of it is quickest."""
         dx, dy = delta(center, state.pos)
         distance = hypot(dx, dy) or 1.0
@@ -195,7 +204,9 @@ class Player8(Player):
         aims = [center, near]
         # A conservative interior edge leaves room for estimation error.
         edge = EDGE_FRACTION * ZONE_RADIUS
-        aims.append((center[0] + dx / distance * edge, center[1] + dy / distance * edge))
+        aims.append(
+            (center[0] + dx / distance * edge, center[1] + dy / distance * edge)
+        )
         drift = min_drift(velocities)
         speed = hypot(*drift)
         if speed > 1e-6:  # cannot hover: arriving upstream gives the longest stay
@@ -212,7 +223,10 @@ class Player8(Player):
             next_center = state.feed if center == (0.0, 0.0) else (0.0, 0.0)
             rx, ry = delta(center, next_center)
             length = hypot(rx, ry) or 1.0
-            return_side = (center[0] + edge * rx / length, center[1] + edge * ry / length)
+            return_side = (
+                center[0] + edge * rx / length,
+                center[1] + edge * ry / length,
+            )
             aims.append(return_side)
             if state.pred is not None:
                 aims.append(safe_anchor(center, state.pred))

@@ -1,4 +1,3 @@
-
 """Route planning on the torus using combinations of currents.
 
 A displacement D is covered by spending a >= 0 days on one current and b >= 0

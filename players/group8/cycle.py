@@ -1,4 +1,3 @@
-
 """Seasonal loop optimization
 
 Plan a complete migration cycle between feeding and breeding zones.
@@ -19,7 +18,6 @@ from core.constants import (
     PREDATION_PROBABILITY,
     ZONE_RADIUS,
 )
-
 from players.group8.navigation import (
     EPS,
     Route,
@@ -34,7 +32,6 @@ from players.group8.navigation import (
     plan_to_zone,
     zone_candidates,
 )
-
 
 FIRST_SUMMER_DAY = 91
 FIRST_WINTER_DAY = 271
@@ -110,16 +107,12 @@ def seasonal_deadline(
         if day >= FIRST_WINTER_DAY:
             return 0.0
 
-        return float(
-            FIRST_WINTER_DAY - day
-        )
+        return float(FIRST_WINTER_DAY - day)
 
     if FIRST_SUMMER_DAY <= day < FIRST_SUMMER_DAY + 90:
         return 0.0
 
-    return float(
-        days_until(day, FIRST_SUMMER_DAY)
-    )
+    return float(days_until(day, FIRST_SUMMER_DAY))
 
 
 def survival_probability(
@@ -127,9 +120,7 @@ def survival_probability(
 ) -> float:
     """Estimated probability of surviving predator exposure."""
 
-    return (
-        1.0 - PREDATION_PROBABILITY
-    ) ** max(0.0, predator_days)
+    return (1.0 - PREDATION_PROBABILITY) ** max(0.0, predator_days)
 
 
 def arrival_penalty(
@@ -141,10 +132,7 @@ def arrival_penalty(
     late = max(0.0, actual - desired)
     early = max(0.0, desired - actual)
 
-    return (
-        LATE_WEIGHT * late
-        + EARLY_WEIGHT * early
-    )
+    return LATE_WEIGHT * late + EARLY_WEIGHT * early
 
 
 def _candidate_points(
@@ -183,10 +171,7 @@ def _candidate_points(
             radius,
         )
 
-        if (
-            pred is None
-            or distance(upstream, pred) > ZONE_RADIUS + 20.0
-        ):
+        if pred is None or distance(upstream, pred) > ZONE_RADIUS + 20.0:
             candidates.append(upstream)
 
     candidates = list(dict.fromkeys(candidates))
@@ -246,16 +231,13 @@ def _simulate_dwell(
         if distance(pos, center) <= ZONE_RADIUS:
             productive_days += 1
 
-        if pred is not None:
-            if distance(pos, pred) <= ZONE_RADIUS + 20.0:
-                predator_days += 1.0
+        if pred is not None and distance(pos, pred) <= ZONE_RADIUS + 20.0:
+            predator_days += 1.0
 
         # Gradually prepare for the next migration.
         progress = (day + 1) / max(1, duration)
 
-        departure_weight = (
-            0.15 if progress >= 0.75 else 0.0
-        )
+        departure_weight = 0.15 if progress >= 0.75 else 0.0
 
         depth = dwell(
             pos,
@@ -311,19 +293,11 @@ def _score_cycle(
     Lower scores are better.
     """
 
-    inbound_days = (
-        inbound.days if inbound is not None else inf
-    )
+    inbound_days = inbound.days if inbound is not None else inf
 
-    inbound_risk = (
-        inbound.risk if inbound is not None else 0.0
-    )
+    inbound_risk = inbound.risk if inbound is not None else 0.0
 
-    total_risk = (
-        outbound.risk
-        + inbound_risk
-        + dwell_risk
-    )
+    total_risk = outbound.risk + inbound_risk + dwell_risk
 
     survival = survival_probability(total_risk)
 
@@ -336,11 +310,7 @@ def _score_cycle(
     )
 
     # Account for the full elapsed time, including dwelling.
-    return_arrival = (
-        outbound.days
-        + dwell_days
-        + inbound_days
-    )
+    return_arrival = outbound.days + dwell_days + inbound_days
 
     return_cost = arrival_penalty(
         return_arrival,
@@ -358,9 +328,7 @@ def _score_cycle(
         + weight * total_risk
         + SURVIVAL_WEIGHT * (1.0 - survival)
         + LATE_WEIGHT * missed_productive_days
-        + TRAVEL_WEIGHT * (
-            outbound.days + inbound_days
-        )
+        + TRAVEL_WEIGHT * (outbound.days + inbound_days)
     )
 
     return score, total_risk, survival
@@ -407,15 +375,9 @@ def optimize_cycle(
     )
 
     # Feeding and breeding seasons begin 180 days apart.
-    next_season_day = (
-        FIRST_SUMMER_DAY
-        if to_breed
-        else FIRST_WINTER_DAY
-    )
+    next_season_day = FIRST_SUMMER_DAY if to_breed else FIRST_WINTER_DAY
 
-    inbound_deadline = float(
-        days_until(day, next_season_day)
-    )
+    inbound_deadline = float(days_until(day, next_season_day))
 
     if inbound_deadline <= outbound_deadline:
         inbound_deadline += DAYS_PER_YEAR
@@ -449,17 +411,11 @@ def optimize_cycle(
         if route is not None:
             outbound_routes.append(route)
 
-    outbound_routes.sort(
-        key=lambda route: route.cost
-    )
+    outbound_routes.sort(key=lambda route: route.cost)
 
     # Stage 2: improve risky routes with predator detours.
     if pred is not None:
-        risky_routes = [
-            route
-            for route in outbound_routes
-            if route.risk > EPS
-        ]
+        risky_routes = [route for route in outbound_routes if route.risk > EPS]
 
         for route in risky_routes[:MAX_DETOUR_CANDIDATES]:
             if route.target is None:
@@ -475,9 +431,8 @@ def optimize_cycle(
                 allow_detours=True,
             )
 
-            if improved is not None:
-                if improved.cost < route.cost:
-                    outbound_routes.append(improved)
+            if improved is not None and improved.cost < route.cost:
+                outbound_routes.append(improved)
 
     if not outbound_routes:
         return None
@@ -495,23 +450,14 @@ def optimize_cycle(
             continue
 
         # Estimate how much time remains in the productive season.
-        season_start = (
-            FIRST_WINTER_DAY
-            if to_breed
-            else FIRST_SUMMER_DAY
-        )
+        season_start = FIRST_WINTER_DAY if to_breed else FIRST_SUMMER_DAY
 
-        arrival_day = (
-            (day - 1 + outbound.days)
-            % DAYS_PER_YEAR
-        ) + 1
+        arrival_day = ((day - 1 + outbound.days) % DAYS_PER_YEAR) + 1
 
         season_end = season_start + 90
 
         if season_start <= arrival_day < season_end:
-            available_dwell = int(
-                season_end - arrival_day
-            )
+            available_dwell = int(season_end - arrival_day)
         else:
             available_dwell = 90
 
@@ -530,11 +476,7 @@ def optimize_cycle(
         if fastest_return is None:
             continue
 
-        time_available = (
-            inbound_deadline
-            - outbound.days
-            - fastest_return.days
-        )
+        time_available = inbound_deadline - outbound.days - fastest_return.days
 
         dwell_duration = max(
             0,
@@ -545,22 +487,18 @@ def optimize_cycle(
             ),
         )
 
-        departure, productive_days, dwell_risk = (
-            _simulate_dwell(
-                start=arrival,
-                center=destination_center,
-                next_center=return_center,
-                velocities=velocities,
-                pred=pred,
-                duration=dwell_duration,
-            )
+        departure, productive_days, dwell_risk = _simulate_dwell(
+            start=arrival,
+            center=destination_center,
+            next_center=return_center,
+            velocities=velocities,
+            pred=pred,
+            duration=dwell_duration,
         )
 
         return_time = max(
             0.0,
-            inbound_deadline
-            - outbound.days
-            - dwell_duration,
+            inbound_deadline - outbound.days - dwell_duration,
         )
 
         inbound = plan_to_zone(
@@ -576,26 +514,23 @@ def optimize_cycle(
         )
 
         # Try a safer return route if the direct route is risky.
-        if pred is not None:
-            if inbound is None or inbound.risk > EPS:
-                safe_return = plan_to_zone(
-                    pos=departure,
-                    center=return_center,
-                    velocities=velocities,
-                    pred=pred,
-                    weight=weight,
-                    deadline=return_time,
-                    count=4,
-                    margin=ZONE_MARGIN,
-                    allow_detours=True,
-                )
+        if pred is not None and (inbound is None or inbound.risk > EPS):
+            safe_return = plan_to_zone(
+                pos=departure,
+                center=return_center,
+                velocities=velocities,
+                pred=pred,
+                weight=weight,
+                deadline=return_time,
+                count=4,
+                margin=ZONE_MARGIN,
+                allow_detours=True,
+            )
 
-                if safe_return is not None:
-                    if (
-                        inbound is None
-                        or safe_return.cost < inbound.cost
-                    ):
-                        inbound = safe_return
+            if safe_return is not None and (
+                    inbound is None or safe_return.cost < inbound.cost
+            ):
+                inbound = safe_return
 
         if inbound is None:
             continue
@@ -616,9 +551,7 @@ def optimize_cycle(
             inbound=inbound,
             destination=arrival,
             return_destination=(
-                inbound.target
-                if inbound.target is not None
-                else return_center
+                inbound.target if inbound.target is not None else return_center
             ),
             departure=departure,
             outbound_days=outbound.days,
