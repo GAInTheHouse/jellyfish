@@ -29,6 +29,7 @@ FIELDS = (
 )
 HEADER_BYTES = sum(width for _, width in FIELDS)
 PLAN_BYTES = 6
+SEARCH_PHASE_SLOT = 5
 REQUIRED_MEMORY = HEADER_BYTES + PLAN_BYTES + 3 * MAP_BYTES
 FOOD_SEEN = 32
 BREEDING_SEEN = 64
@@ -57,5 +58,5 @@ def write_float(value: float, memory: bytearray, offset: int, width: int) -> Non
 
 
 def clear_route(memory: bytearray, plan_offset: int, goal: int = 0) -> None:
-    # goal, first depth/days, second depth/days, reserved
-    memory[plan_offset : plan_offset + PLAN_BYTES] = bytes([goal, 0, 0, 0, 0, 0])
+    # Preserve the search phase in the final byte.
+    memory[plan_offset : plan_offset + SEARCH_PHASE_SLOT] = bytes([goal, 0, 0, 0, 0])

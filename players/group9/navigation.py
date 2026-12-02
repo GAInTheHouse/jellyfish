@@ -3,7 +3,7 @@
 Group 9 uses north-positive relative Y coordinates throughout these helpers.
 """
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from itertools import combinations, product
 from math import hypot
 
@@ -34,21 +34,11 @@ def exposure(position: Point, velocity: Point, days: int, predator: Point) -> in
     )
 
 
-def travel_plan(
-    position: Point,
-    target: Point,
-    velocities: Sequence[Point],
-    predator: Point | None = None,
-) -> Route | None:
-    """Find a two-current route; retain whole-day legs in execution order.
-
-    Time-optimal fractional routes use at most two currents. Check rounded
-    routes to 25 torus images, then score both orders of the fastest candidates.
-    Each leg fits a byte; longer routes are reconsidered after shorter fallback
-    rides rather than allowing near-parallel currents to produce huge plans.
-    """
+def rounded_routes(
+    position: Point, target: Point, velocities: Sequence[Point]
+) -> Iterator[tuple[int, float, Route]]:
+    """Solve for two currents at 25 torus images and round to whole days."""
     dx, dy = delta(position[0], target[0]), delta(position[1], target[1])
-    candidates = []
     for wrap_x, wrap_y in product(range(-2, 3), repeat=2):
         target_x, target_y = dx + wrap_x * SIZE, dy + wrap_y * SIZE
         for first, second in combinations(range(4), 2):
@@ -73,18 +63,64 @@ def travel_plan(
                 first_days * ay + second_days * by - target_y,
             )
             if error <= 30:
-                candidates.append(
-                    (total, error, first, first_days, second, second_days)
-                )
+                yield total, error, (first, first_days, second, second_days)
+
+
+def travel_plan(
+    position: Point,
+    center: Point,
+    velocities: Sequence[Point],
+    predator: Point | None = None,
+    *,
+    deadline: int | None = None,
+) -> Route | None:
+    """Find a route whose arrival leaves room for error in the zone estimate."""
+    anchor = safe_anchor(center, predator)
+    dx, dy = delta(center[0], position[0]), delta(center[1], position[1])
+    scale = 100 / (hypot(dx, dy) or 1)
+    dx, dy = (dx * scale, dy * scale) if dx or dy else (100, 0)
+    targets = (
+        anchor,
+        (center[0] + dx, center[1] + dy),
+        (center[0] - dx, center[1] - dy),
+        (center[0] - dy, center[1] + dx),
+        (center[0] + dy, center[1] - dx),
+    )
+    candidates: dict[Route, float] = {}
+    for target in targets:
+        for total, error, route in rounded_routes(position, target, velocities):
+            first, days_a, second, days_b = route
+            ax, ay = velocities[first]
+            bx, by = velocities[second]
+            end = (
+                position[0] + days_a * ax + days_b * bx,
+                position[1] + days_a * ay + days_b * by,
+            )
+            inset = distance(end, center)
+            # Keep at least 35 km for map error even after rounding the route.
+            if inset > RADIUS - 35:
+                continue
+            clearance = distance(end, predator) if predator is not None else SIZE
+            if clearance < RADIUS + 35:
+                continue
+            lateness = max(0, total - deadline) if deadline is not None else 0
+            score = total + 3 * lateness + inset / 100 + error / 100
+            candidates[route] = min(score, candidates.get(route, float("inf")))
+
     if not candidates:
         return None
-    candidates.sort()
+    ranked = sorted(candidates, key=candidates.__getitem__)
     if predator is None:
-        return candidates[0][2:]
+        return ranked[0]
+
     best_route, best_score = None, float("inf")
-    for total, error, first, first_days, second, second_days in candidates[:16]:
+    for route in ranked[:16]:
+        lower_bound = candidates[route]
+        if lower_bound >= best_score:
+            break
+        first, first_days, second, second_days = route
         for a, days_a, b, days_b in (
-            (first, first_days, second, second_days),
+            route,
             (second, second_days, first, first_days),
         ):
             midpoint = (
@@ -93,7 +129,7 @@ def travel_plan(
             )
             risky_days = exposure(position, velocities[a], days_a, predator)
             risky_days += exposure(midpoint, velocities[b], days_b, predator)
-            score = total + PREDATOR_DAY_COST * risky_days + error / 100
+            score = lower_bound + PREDATOR_DAY_COST * risky_days
             if score < best_score:
                 best_route, best_score = (a, days_a, b, days_b), score
     return best_route
