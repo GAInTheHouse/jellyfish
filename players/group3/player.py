@@ -78,7 +78,7 @@ class Player3(Player):
 
     def __init__(self, memory_size, lifetime_days, rng, strategies=None):
         super().__init__(memory_size, lifetime_days, rng)
-        # None reads GROUP3_STRATEGIES. Unset is the shipped pair: season and predator.
+        # None reads GROUP3_STRATEGIES. Unset is season, predator, sprint, rim, and park.
         self.strategies = Strategies.resolve(strategies)
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
@@ -481,6 +481,111 @@ def flee_depth(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> Depth | N
     return Depth(depth_index)
 
 
+def _headings_known(state: JellyfishMemory) -> bool:
+    return all(state.current_heading_known)
+
+
+def exit_depth(state: JellyfishMemory) -> Depth:
+    """Current that leaves the predator soonest, or the fastest if we cannot tell.
+
+    With the center known and the dead reckoning still inside the disk, each
+    current is timed to the rim and the shortest time wins. A slow current
+    that only has to hop a short chord beats a fast current aimed at the far
+    side. When the center is unknown, or the reckoning says we are already
+    outside, every current is a crossing of unknown length and the fastest one
+    spends the fewest days inside.
+    """
+    velocities = current_velocities(state)
+    predator = state.zones[ZoneIndex.PREDATOR]
+    if predator.center_known:
+        offset_from_center = navigation.torus_displacement(
+            predator.center, state.position
+        )
+        if hypot(*offset_from_center) <= navigation.ZONE_RADIUS:
+            index = navigation.depth_fastest_exit(velocities, offset_from_center)
+            if index is not None:
+                return Depth(index)
+    return Depth(navigation.depth_fastest(velocities))
+
+
+def sprint_depth(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> Depth | None:
+    """Exit-time flee, including search and travel. None when the switch is off."""
+    if not _ctx().strategies.sprint or not snapshot.in_predator_zone:
+        return None
+    if state.mode == Mode.DISCOVER_CURRENTS or not _headings_known(state):
+        return None
+    return exit_depth(state)
+
+
+def _consume_plan_day(state: JellyfishMemory) -> None:
+    """Drop today from the plan so a sprint does not resume the same slow leg."""
+    if state.plan_repeats:
+        clear_plan(state)
+        return
+    if not is_plan_finished(state):
+        state.current_day_in_plan += 1
+
+
+def rim_jog_depth(
+    state: JellyfishMemory, snapshot: JellyfishSnapshot, track_direction: Point
+) -> Depth | None:
+    """Sideways step that moves a one-way route out to the predator rim."""
+    if not _ctx().strategies.rim or snapshot.in_predator_zone:
+        return None
+    if not _headings_known(state):
+        return None
+    predator = state.zones[ZoneIndex.PREDATOR]
+    if not predator.center_known:
+        return None
+    velocities = current_velocities(state)
+    if not navigation.velocities_share_half_plane(velocities):
+        return None
+    predator_offset = navigation.torus_displacement(state.position, predator.center)
+    index = navigation.depth_to_clear_disk(velocities, predator_offset, track_direction)
+    if index is None:
+        return None
+    return Depth(index)
+
+
+def _can_finish_travel(snapshot: JellyfishSnapshot, target_zone: ZoneIndex) -> bool:
+    """True when the trip may stop. ``clear`` refuses the predator overlap."""
+    if not sensed_zone_membership(snapshot)[target_zone]:
+        return False
+    return not (_ctx().strategies.clear and snapshot.in_predator_zone)
+
+
+def park_depth(
+    state: JellyfishMemory, snapshot: JellyfishSnapshot, zone_index: ZoneIndex
+) -> Depth | None:
+    """Wait on a one-way ocean only while tomorrow is still safe.
+
+    Inside the predator, leave on the exit-time current. Outside, ride the
+    depth that stays in the zone and out of the disk the longest. The day that
+    wait runs out, take the fastest current instead of drifting in.
+    """
+    if not _ctx().strategies.park or not _headings_known(state):
+        return None
+    if snapshot.in_predator_zone:
+        return exit_depth(state)
+    velocities = current_velocities(state)
+    if not navigation.velocities_share_half_plane(velocities):
+        return None
+    zone = state.zones[zone_index]
+    predator = state.zones[ZoneIndex.PREDATOR]
+    if not zone.center_known or not predator.center_known:
+        return None
+    zone_offset = navigation.torus_displacement(state.position, zone.center)
+    if hypot(*zone_offset) > navigation.ZONE_RADIUS:
+        return None
+    predator_offset = navigation.torus_displacement(state.position, predator.center)
+    index, safe_days = navigation.depth_longest_safe_hold(
+        velocities, zone_offset, predator_offset
+    )
+    if safe_days >= 1:
+        return Depth(index)
+    return exit_depth(state)
+
+
 def _install_plan(
     state: JellyfishMemory,
     plan: navigation.MovementPlan,
@@ -565,6 +670,10 @@ def _install_station_plan(
 def choose_depth(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> Depth:
     if not stores_movement_plan(_ctx().memory_size):
         rebuild_unpersisted_plan(state, snapshot)
+    sprinting = sprint_depth(state, snapshot)
+    if sprinting is not None:
+        _consume_plan_day(state)
+        return sprinting
     for _ in range(MAXIMUM_MODE_TRANSITIONS_PER_DAY):
         chosen_depth = MODE_HANDLERS[state.mode](state, snapshot)
         if chosen_depth is not None:
@@ -587,10 +696,13 @@ def handle_comb_search(
     state: JellyfishMemory, snapshot: JellyfishSnapshot
 ) -> Depth | None:
     """Sweep the ocean until the feeding zone is sensed."""
-    if snapshot.in_feeding_zone:
+    # ``clear`` keeps searching through a feeding spot that is also predator.
+    if snapshot.in_feeding_zone and _can_finish_travel(snapshot, ZoneIndex.FEEDING):
         state.mode = Mode.AT_FEEDING
         clear_plan(state)
         return None
+    if navigation.plan_total_days(state.plan_days_per_depth) == 0:
+        begin_comb_search(state)
     # The salted prelude is a one-shot leg; the comb itself repeats.
     if _ctx().strategies.stagger and not state.plan_repeats and is_plan_finished(state):
         set_plan(
@@ -605,6 +717,14 @@ def handle_comb_search(
         )
     # A sweep that crosses the predator rides through. Reversing out and then
     # resuming the same leg walks back into the disk and stays there.
+    # ``sprint`` never reaches this line while inside the disk. ``rim`` slides
+    # the next lap sideways before that happens, on a one-way ocean only.
+    velocities = current_velocities(state)
+    road = velocities[navigation.depth_fastest(velocities)]
+    jog = rim_jog_depth(state, snapshot, road)
+    if jog is not None:
+        clear_plan(state)
+        return jog
     return follow_plan(state)
 
 
@@ -616,11 +736,19 @@ def handle_travel(
 ) -> Depth | None:
     """Run a one-shot travel plan; re-plan a few times if it misses the zone."""
     # Stop on the day the target is sensed, so a long leg cannot carry us
-    # out the far side and into the wrong season.
-    if _ctx().strategies.season and sensed_zone_membership(snapshot)[target_zone]:
+    # out the far side and into the wrong season. ``clear`` waits until the
+    # spot is outside the predator as well.
+    if _ctx().strategies.season and _can_finish_travel(snapshot, target_zone):
         state.mode = arrival_mode
         clear_plan(state)
         return None
+    velocities = current_velocities(state)
+    jog = rim_jog_depth(
+        state, snapshot, velocities[navigation.depth_fastest(velocities)]
+    )
+    if jog is not None:
+        clear_plan(state)
+        return jog
     if not is_plan_finished(state):
         return follow_plan(state)
 
@@ -634,6 +762,12 @@ def handle_travel(
             return follow_plan(state)
 
     # Arrived, or out of retries / ideas: hold station anyway.
+    # Still inside the predator, ``clear`` keeps moving instead of waiting there.
+    if _ctx().strategies.clear and snapshot.in_predator_zone:
+        fled = flee_depth(state, snapshot)
+        if fled is not None:
+            return fled
+        return Depth.SURFACE
     state.mode = arrival_mode
     clear_plan(state)
     return None
@@ -655,6 +789,10 @@ def hold_station(
     state: JellyfishMemory, snapshot: JellyfishSnapshot, zone_index: ZoneIndex
 ) -> Depth:
     """Loiter around the zone's anchor, heading back whenever we stray."""
+    # On a one-way ocean, ``park`` waits only while tomorrow stays safe.
+    waiting = park_depth(state, snapshot, zone_index)
+    if waiting is not None:
+        return waiting
     # Sitting in the predator is what prevents births. A trip or a comb is
     # allowed to cross; a station is not.
     if snapshot.in_predator_zone and (state.plan_repeats or is_plan_finished(state)):
