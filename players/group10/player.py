@@ -59,7 +59,9 @@ class Player10(Player):
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
         if self.layout is None:
-            return self._tiny(snapshot) if self._tiny_ok else self._sense_only(snapshot)
+            if self._tiny_ok:
+                return self._tiny(snapshot)
+            return self._micro(snapshot)
         chart = dead_reckoning.decode(snapshot.memory, self.layout)
         dead_reckoning.update(chart, snapshot, self.layout)
         action = self._navigate(snapshot, chart)
@@ -152,10 +154,18 @@ class Player10(Player):
         return best
 
     def _tiny(self, s: JellyfishSnapshot) -> Action:
+        """4-7 bytes. Each lineage plays sense-only or the memory strategy."""
         m = s.memory
+        strat = (m[3] >> 2) & 1  # 0 = memory strategy, 1 = plain sense-only
+        if dead_reckoning.is_original(s) and s.age_days == 0:
+            strat = int(self.rng.random() < 0.5)
+        if strat:
+            m[3] = 1 << 2
+            return self._sense_only(s)
+
         heads = [(m[d >> 1] >> (4 * (d & 1))) & 15 for d in range(4)]
         mode, slot, count = m[2] & 3, (m[2] >> 2) & 3, m[2] >> 4
-        was_goal, was_pred, esc = m[3] & 1, (m[3] >> 1) & 1, (m[3] >> 2) & 3
+        was_goal = m[3] & 1
         learned = m[3] >> 4  # bit d set = heading of depth d is stored
 
         here = int(s.depth)
@@ -176,10 +186,7 @@ class Player10(Player):
         if forced is not None:
             depth = forced
         elif s.in_predator_zone:
-            if not was_pred:
-                opp = self._opposite(vels, s.velocity) if learned == 15 else None
-                esc = int(opp if opp is not None else Depth.SURFACE)
-            depth = Depth(esc)
+            depth = Depth.SURFACE  # fastest way out, same as sense-only
         elif inside:
             if mode != INSIDE:  # just entered: keep riding the entry current
                 speed = max(hypot(*s.velocity), 5.0)
@@ -190,12 +197,12 @@ class Player10(Player):
                 depth = Depth.DEEP
         elif mode == INSIDE:  # just stepped out: head back
             opp = self._opposite(vels, s.velocity)
-            if opp is None:  # no current flows back toward the zone
+            if opp is None:
                 mode = SEARCH
                 depth = navigation.sweep((s.year - 1) * 360 + s.day_of_year, vels)
             else:
                 slot = int(opp)
-                mode, count, depth = RETURN, RETURN_GIVE_UP, opp
+                mode, count, depth = RETURN, 5, opp
         elif mode == RETURN and count > 0:
             depth, count = Depth(slot), count - 1
         else:
@@ -205,8 +212,41 @@ class Player10(Player):
         m[0] = heads[0] | (heads[1] << 4)
         m[1] = heads[2] | (heads[3] << 4)
         m[2] = mode | (slot << 2) | (count << 4)
-        m[3] = int(breeding) | (int(s.in_predator_zone) << 1) | (esc << 2) | (learned << 4)
+        m[3] = int(breeding) | (learned << 4)  # bit 2 (strategy) stays 0
         return Action(depth)
+
+    def _micro(self, s: JellyfishSnapshot) -> Action:
+        """1-3 bytes: half the lineages play sense-only, half add an entry push.
+
+        Bits 0-1 entry depth, 2-5 push days left, 6 = push strategy, 7 = active.
+        """
+        m = s.memory
+        slot, count = m[0] & 3, (m[0] >> 2) & 15
+        strat, active = (m[0] >> 6) & 1, m[0] >> 7
+        if dead_reckoning.is_original(s) and s.age_days == 0:
+            strat = int(self.rng.random() < 0.5)
+        if not strat:
+            m[0] = 0
+            return self._sense_only(s)
+
+        breeding = s.reproduction_capacity > 0 and s.season in self.BREEDING_SEASONS
+        inside = s.in_breeding_zone if breeding else s.in_feeding_zone
+        if s.in_predator_zone:
+            active = 0
+            action = Action(Depth.SURFACE)
+        elif inside:
+            if not active:  # just entered: keep riding the entry current
+                speed = max(hypot(*s.velocity), 5.0)
+                active, slot, count = 1, int(s.depth), min(15, ceil(130 / speed))
+            if count > 0:
+                action, count = Action(Depth(slot)), count - 1
+            else:
+                action = Action(Depth.DEEP)
+        else:
+            active = 0
+            action = self._sense_only(s)
+        m[0] = slot | (count << 2) | (1 << 6) | (active << 7)
+        return action
 
     def _sense_only(self, s: JellyfishSnapshot) -> Action:
         """The original memory-free rules, for memory below 8 bytes."""
