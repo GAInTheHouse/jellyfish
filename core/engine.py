@@ -9,7 +9,6 @@ from time import perf_counter
 import core.constants as c
 from core.action import Action
 from core.depth import Depth
-from core.geometry import wrap
 from core.jellyfish import Jellyfish
 from core.ocean import Ocean
 from core.player import Player
@@ -156,39 +155,75 @@ class Engine:
         self.events.append(Event(cause, g.index, j.x, j.y, j.depth))
 
     def _step_group(self, g: Group, doy: int) -> None:
+        """One day for one group. This is the simulator's hot loop: per-day
+        values are computed once up front, and zone checks are inlined, so
+        large populations stay fast. The rules are applied in the order
+        listed in the README."""
         ocean = self.ocean
         year = self.year
         season = season_of(doy)
+        summer = season == Season.SUMMER
+        winter = season == Season.WINTER
+        t = self.t
+        lifetime = self.config.lifetime_days
+        msize = self.config.memory_size
+        max_pop = self.config.max_population
+        act = g.player.act
+        rand = g.rng.random
+        p_eaten = c.PREDATION_PROBABILITY
+        mature = c.EAT_DAYS_TO_MATURE
+        size, half = c.OCEAN_SIZE, c.OCEAN_SIZE / 2
+
+        # per-depth current values, computed once per day
+        cur = {
+            d: (ocean.currents[d].heading, d.speed, ocean.currents[d].velocity)
+            for d in Depth
+        }
+        fx, fy, fr2 = ocean.feeding.x, ocean.feeding.y, ocean.feeding.radius**2
+        bx, by, br2 = ocean.breeding.x, ocean.breeding.y, ocean.breeding.radius**2
+        px, py, pr2 = ocean.predator.x, ocean.predator.y, ocean.predator.radius**2
+
+        def inside(x: float, y: float, zx: float, zy: float, r2: float) -> bool:
+            dx = abs(x - zx)
+            if dx > half:
+                dx = size - dx
+            dy = abs(y - zy)
+            if dy > half:
+                dy = size - dy
+            return dx * dx + dy * dy <= r2
+
         survivors: list[Jellyfish] = []
         newborns: list[Jellyfish] = []
+        time_used = 0.0
 
         for j in g.alive:
             # 1. old age
-            if self.t - j.birth_t >= self.config.lifetime_days:
+            if t - j.birth_t >= lifetime:
                 self._kill(g, j, "age")
                 continue
 
             # 2. sense (at the start-of-day position)
-            in_feed = ocean.feeding.contains(j.x, j.y)
-            in_breed = ocean.breeding.contains(j.x, j.y)
-            in_pred = ocean.predator.contains(j.x, j.y)
+            x, y = j.x, j.y
+            in_feed = inside(x, y, fx, fy, fr2)
+            in_breed = inside(x, y, bx, by, br2)
+            in_pred = inside(x, y, px, py, pr2)
 
             # 3. predation risk for starting the day in the predator zone
-            if in_pred and g.rng.random() < c.PREDATION_PROBABILITY:
+            if in_pred and rand() < p_eaten:
                 self._kill(g, j, "predator")
                 continue
 
-            cur = ocean.currents[j.depth]
+            heading, speed, velocity = cur[j.depth]
             snap = JellyfishSnapshot(
                 day_of_year=doy,
                 year=year,
                 season=season,
-                birth_day_of_year=day_of_year(j.birth_t),
-                birth_year=year_of(j.birth_t),
+                birth_day_of_year=j.birth_doy,
+                birth_year=j.birth_year,
                 depth=j.depth,
-                heading=cur.heading,
-                speed=cur.speed,
-                velocity=cur.velocity,
+                heading=heading,
+                speed=speed,
+                velocity=velocity,
                 in_feeding_zone=in_feed,
                 in_breeding_zone=in_breed,
                 in_predator_zone=in_pred,
@@ -199,18 +234,23 @@ class Engine:
             # 4. ask the player
             start = perf_counter()
             try:
-                action = g.player.act(snap)
-                action = self._validate(action, j)
+                action = act(snap)
+                if (
+                    type(action) is not Action
+                    or type(action.depth) is not Depth
+                    or len(j.memory) != msize
+                ):
+                    action = self._validate(action, j)
             except Exception:  # noqa: BLE001 - one broken group must not stop the run
-                g.time_used += perf_counter() - start
+                g.time_used += time_used + perf_counter() - start
                 self._crash(g, traceback.format_exc())
                 return
-            g.time_used += perf_counter() - start
+            time_used += perf_counter() - start
 
             # 5. eat
-            if action.eat and in_feed and season == Season.SUMMER:
+            if summer and in_feed and action.eat:
                 g.stats.eat_days += 1
-                if j.eat_days_total >= c.EAT_DAYS_TO_MATURE:
+                if j.eat_days_total >= mature:
                     j.summer_feed_days += 1
                 j.eat_days_total += 1
 
@@ -218,32 +258,37 @@ class Engine:
             #    born inside the predator zone, so a parent standing where the
             #    breeding and predator zones overlap keeps its capacity for later.
             if (
-                action.reproduce
+                winter
                 and in_breed
                 and not in_pred
-                and season == Season.WINTER
                 and j.capacity > 0
+                and action.reproduce
             ):
-                if g.population + len(newborns) < self.config.max_population:
+                if g.population + len(newborns) < max_pop:
                     j.capacity -= 1
                     j.offspring += 1
-                    baby = self._new_jelly(g.index, j.x, j.y, action.depth, j)
+                    baby = self._new_jelly(g.index, x, y, action.depth, j)
                     newborns.append(baby)
                     g.stats.births += 1
                     g.stats.max_generation = max(
                         g.stats.max_generation, baby.generation
                     )
-                    self.events.append(Event("birth", g.index, j.x, j.y, baby.depth))
+                    self.events.append(Event("birth", g.index, x, y, baby.depth))
                 else:
                     g.stats.births_blocked += 1
 
             # 7. drift with the chosen current
-            j.depth = action.depth
-            dx, dy = ocean.currents[j.depth].velocity
-            j.prev_x, j.prev_y = j.x, j.y
-            j.x, j.y = wrap(j.x + dx), wrap(j.y + dy)
+            depth = action.depth
+            dx, dy = cur[depth][2]
+            j.depth = depth
+            j.prev_x, j.prev_y = x, y
+            nx, ny = (x + dx) % size, (y + dy) % size
+            # float % can round a tiny negative up to exactly `size`
+            j.x = 0.0 if nx >= size else nx
+            j.y = 0.0 if ny >= size else ny
             survivors.append(j)
 
+        g.time_used += time_used
         g.alive = survivors + newborns
 
     def _validate(self, action: object, j: Jellyfish) -> Action:

@@ -34,8 +34,14 @@ class Jellyfish:
     prev_x: float = field(default=0.0)
     prev_y: float = field(default=0.0)
 
+    # calendar date of birth, computed once (the snapshot reports it daily)
+    birth_doy: int = field(default=0)
+    birth_year: int = field(default=0)
+
     def __post_init__(self) -> None:
         self.prev_x, self.prev_y = self.x, self.y
+        self.birth_doy = self.birth_t % c.DAYS_PER_YEAR + 1
+        self.birth_year = self.birth_t // c.DAYS_PER_YEAR + 1
 
     @property
     def is_mature(self) -> bool:
