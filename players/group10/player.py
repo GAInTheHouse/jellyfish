@@ -186,7 +186,8 @@ class Player10(Player):
         if forced is not None:
             depth = forced
         elif s.in_predator_zone:
-            depth = Depth.SURFACE  # fastest way out, same as sense-only
+            depth = Depth.SURFACE
+            mode, count = SEARCH, 0 
         elif inside:
             if mode != INSIDE:  # just entered: keep riding the entry current
                 speed = max(hypot(*s.velocity), 5.0)
