@@ -10,7 +10,7 @@ from __future__ import annotations
 import contextvars
 import random
 from dataclasses import dataclass
-from math import atan2, cos, hypot, pi, sin
+from math import hypot
 
 from core import constants
 from core.action import Action
@@ -83,9 +83,8 @@ class Player3(Player):
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
         if self.memory_size < required_memory_bytes(self.memory_size):
-            if self.memory_size >= 8:
-                return compact_action(snapshot)
-            return sensor_sweep_action(snapshot)
+            # Not enough memory for this design: drift slowly, eat and breed.
+            return Action(FALLBACK_DEPTH)
 
         token = _ACT.set(_ActContext(self.strategies, self.memory_size, self.rng))
         try:
@@ -108,94 +107,6 @@ def is_original_jellyfish(snapshot: JellyfishSnapshot) -> bool:
 def is_newborn_first_day(snapshot: JellyfishSnapshot) -> bool:
     """True on an offspring's first act(): it has not drifted yet."""
     return snapshot.age_days == 1 and not is_original_jellyfish(snapshot)
-
-
-def quantize_compact_coordinate(coordinate: float) -> int:
-    return round(coordinate * 256 / 1000) % 256
-
-
-def compact_action(snapshot: JellyfishSnapshot) -> Action:
-    """Track headings, position, and a feeding landmark in eight bytes."""
-    mem = snapshot.memory
-    flags = mem[7]
-    if snapshot.age_days < 4 and is_original_jellyfish(snapshot):
-        if snapshot.age_days:
-            mem[3] = (mem[3] + quantize_compact_coordinate(snapshot.velocity[0])) % 256
-            mem[4] = (mem[4] + quantize_compact_coordinate(snapshot.velocity[1])) % 256
-        packed = int.from_bytes(mem[:3], "little")
-        angle = atan2(snapshot.velocity[1], snapshot.velocity[0])
-        packed |= (round(64 * angle / (2 * pi)) % 64) << (6 * snapshot.depth)
-        mem[:3] = packed.to_bytes(3, "little")
-        if snapshot.age_days < 3:
-            return Action(Depth((snapshot.depth + 1) % 4))
-    elif not is_newborn_first_day(snapshot):
-        mem[3] = (mem[3] + quantize_compact_coordinate(snapshot.velocity[0])) % 256
-        mem[4] = (mem[4] + quantize_compact_coordinate(snapshot.velocity[1])) % 256
-
-    if snapshot.in_feeding_zone and not flags & 1:
-        vx, vy = snapshot.velocity
-        # Aim inward from the point where feeding was first sensed.
-        speed = max(1, (vx * vx + vy * vy) ** 0.5)
-        mem[5] = (mem[3] + quantize_compact_coordinate(85 * vx / speed)) % 256
-        mem[6] = (mem[4] + quantize_compact_coordinate(85 * vy / speed)) % 256
-        flags |= 1
-        mem[7] = flags
-
-    packed = int.from_bytes(mem[:3], "little")
-    velocities = []
-    for depth in Depth:
-        angle = ((packed >> (6 * depth)) & 63) * 2 * pi / 64
-        velocities.append((depth.speed * cos(angle), depth.speed * sin(angle)))
-    if snapshot.in_predator_zone:
-        return Action(Depth.SURFACE)
-    if not flags & 1:
-        plan = navigation.plan_comb(velocities)
-        day = snapshot.age_days % sum(plan)
-        for depth, length in enumerate(plan):
-            if day < length:
-                return Action(Depth(depth))
-            day -= length
-
-    breeding = snapshot.day_of_year >= 215 and (
-        snapshot.day_of_year <= 270 or snapshot.reproduction_capacity > 0
-    )
-    # Use a verified feeding location when the original estimated inset
-    # has drifted outside the disk.
-    if snapshot.in_feeding_zone and not breeding:
-        error = navigation.torus_distance(
-            (mem[3] * 1000 / 256, mem[4] * 1000 / 256),
-            (mem[5] * 1000 / 256, mem[6] * 1000 / 256),
-        )
-        if error > 140:
-            mem[5], mem[6] = mem[3], mem[4]
-    target = (0, 0) if breeding else (mem[5], mem[6])
-    displacement = navigation.wrap_point(
-        ((target[0] - mem[3]) * 1000 / 256, (target[1] - mem[4]) * 1000 / 256)
-    )
-    # Replan a route on the torus, using slow local holding near its endpoint.
-    if navigation.torus_distance(displacement, (0, 0)) <= 40:
-        nearest_depth = min(
-            Depth, key=lambda depth: navigation.torus_distance(velocities[depth], displacement)
-        )
-        return Action(nearest_depth)
-    plan = navigation.plan_travel(displacement, velocities)
-    if plan:
-        for depth, days in enumerate(plan):
-            if days:
-                return Action(Depth(depth))
-    return Action(Depth.SURFACE)
-
-
-def sensor_sweep_action(snapshot: JellyfishSnapshot) -> Action:
-    """Use seasonal search and zone feedback without a stored map."""
-    if snapshot.in_predator_zone:
-        return Action(Depth.SURFACE)
-    if snapshot.day_of_year < 215 and snapshot.in_feeding_zone:
-        return Action(Depth.DEEP)
-    if snapshot.day_of_year >= 215 and snapshot.in_breeding_zone:
-        return Action(Depth.DEEP)
-    sweep, day = divmod(snapshot.age_days, 43)
-    return Action(Depth.SURFACE if day < 25 else Depth(1 + sweep % 3))
 
 
 def sensed_zone_membership(snapshot: JellyfishSnapshot) -> dict[ZoneIndex, bool]:
@@ -874,61 +785,10 @@ def handle_travel_to_breeding(
     return handle_travel(state, snapshot, ZoneIndex.BREEDING, Mode.AT_BREEDING)
 
 
-def rollout_depth(
-    state: JellyfishMemory, snapshot: JellyfishSnapshot, zone_index: ZoneIndex
-) -> Depth | None:
-    """Choose a depth by scoring short two-leg paths through usable habitat."""
-    zone = state.zones[zone_index]
-    predator = state.zones[ZoneIndex.PREDATOR]
-    if not zone.center_known or snapshot.in_predator_zone:
-        return None
-    if not sensed_zone_membership(snapshot)[zone_index]:
-        return None
-    if zone_index == ZoneIndex.FEEDING and snapshot.season != Season.SUMMER:
-        return None
-    if zone_index == ZoneIndex.BREEDING and snapshot.season != Season.WINTER:
-        return None
-    horizon = 4
-    if zone_index == ZoneIndex.BREEDING:
-        horizon = min(horizon, snapshot.reproduction_capacity - 1)
-    if horizon <= 0:
-        return None
-    velocities = current_velocities(state)
-    anchor = zone_anchor(state, zone_index)
-    # Try two-leg sequences, retaining the first depth of the best sequence.
-    best = None
-    for first in range(4):
-        for second in range(4):
-            x, y = state.position
-            safe_days = 0
-            risk_days = 0
-            for day in range(horizon):
-                dx, dy = velocities[first if day < 2 else second]
-                x, y = x + dx, y + dy
-                risk = predator.center_known and navigation.torus_distance(
-                    (x, y), predator.center
-                ) <= navigation.ZONE_RADIUS
-                risk_days += risk
-                safe_days += not risk and navigation.torus_distance(
-                    (x, y), zone.center
-                ) <= navigation.ZONE_RADIUS
-            candidate = (-risk_days, safe_days, -navigation.torus_distance((x, y), anchor), first)
-            if best is None or candidate > best:
-                best = candidate
-    if best[1] == 0:
-        return None
-    clear_plan(state)
-    return Depth(best[3])
-
-
 def hold_station(
     state: JellyfishMemory, snapshot: JellyfishSnapshot, zone_index: ZoneIndex
 ) -> Depth:
     """Loiter around the zone's anchor, heading back whenever we stray."""
-    if stores_movement_plan(_ctx().memory_size):
-        depth = rollout_depth(state, snapshot, zone_index)
-        if depth is not None:
-            return depth
     # On a one-way ocean, ``park`` waits only while tomorrow stays safe.
     waiting = park_depth(state, snapshot, zone_index)
     if waiting is not None:
@@ -959,31 +819,6 @@ def hold_station(
         )
         set_plan(state, loiter_plan, repeats=True)
     return follow_plan(state)
-
-
-def safe_arrival_days(
-    state: JellyfishMemory, plan: navigation.MovementPlan, target_zone: ZoneIndex
-) -> int:
-    """Estimate the first day inside the target and outside the predator disk."""
-    zone = state.zones[target_zone]
-    if not zone.center_known:
-        return navigation.plan_total_days(plan)
-    predator = state.zones[ZoneIndex.PREDATOR]
-    position = state.position
-    velocities = current_velocities(state)
-    day = 0
-    for index, days in enumerate(plan):
-        dx, dy = velocities[index]
-        for _ in range(days):
-            position = (position[0] + dx, position[1] + dy)
-            day += 1
-            if navigation.torus_distance(position, zone.center) > navigation.ZONE_RADIUS:
-                continue
-            if not predator.center_known or navigation.torus_distance(
-                position, predator.center
-            ) > navigation.ZONE_RADIUS:
-                return day
-    return day
 
 
 def try_leaving_feeding_for_breeding(
@@ -1021,8 +856,6 @@ def try_leaving_feeding_for_breeding(
         )
     else:
         travel_days = navigation.plan_total_days(plan)
-    if stores_movement_plan(_ctx().memory_size):
-        travel_days = safe_arrival_days(state, plan, ZoneIndex.BREEDING)
     if _ctx().strategies.season:
         if not should_leave_for_breeding(snapshot.day_of_year, travel_days, capacity):
             return False
@@ -1061,8 +894,6 @@ def try_leaving_breeding_for_feeding(
     travel_days = navigation.days_until_within(
         plan, current_velocities(state), displacement, radius
     )
-    if stores_movement_plan(_ctx().memory_size):
-        travel_days = safe_arrival_days(state, plan, ZoneIndex.FEEDING)
     if not should_leave_for_feeding(snapshot.day_of_year, travel_days):
         return False
     begin_travel(state, Mode.TRAVEL_TO_FEEDING, plan)
