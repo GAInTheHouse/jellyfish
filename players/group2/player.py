@@ -100,6 +100,7 @@ OFFSET_POINTS = {"breed": (8, 2.0), "breed_inside": (9, 2.0), "spawn": (9, 2.0)}
 GENE_FIELDS = ("gene_spawn_dir", "gene_spawn_radius", "gene_buffer")
 FIELD_BITS: dict[str, int] = dict(LAYOUT)
 
+
 # ---------------------------------------------------------------- quantising
 def encode_coord(value: float, bits: int) -> int:
     """Map a torus coordinate in [0, 1000) to an integer of `bits` bits."""
