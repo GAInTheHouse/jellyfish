@@ -1,5 +1,5 @@
 import random
-from math import cos, hypot, sin, tau
+from math import ceil, cos, hypot, sin, tau
 
 from core.action import Action
 from core.constants import OCEAN_SIZE
@@ -8,6 +8,9 @@ from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
 from players.group10 import dead_reckoning, navigation
+
+SEARCH, INSIDE, RETURN = 0, 1, 2
+RETURN_GIVE_UP = 15
 
 
 class Player10(Player):
@@ -51,10 +54,12 @@ class Player10(Player):
         super().__init__(memory_size, lifetime_days, rng)
         # Depends only on the memory size, never on a particular jellyfish.
         self.layout = dead_reckoning.layout_for(memory_size)
+        self._tiny_ok = memory_size >= 4
+    
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
         if self.layout is None:
-            return self._sense_only(snapshot)
+            return self._tiny(snapshot) if self._tiny_ok else self._sense_only(snapshot)
         chart = dead_reckoning.decode(snapshot.memory, self.layout)
         dead_reckoning.update(chart, snapshot, self.layout)
         action = self._navigate(snapshot, chart)
@@ -132,6 +137,76 @@ class Player10(Player):
             return self.ESCAPE
         day_index = (s.year - 1) * 360 + s.day_of_year
         return navigation.sweep(day_index, vels)
+
+    @staticmethod
+    def _opposite(vels, v) -> Depth | None:
+        """Depth whose drift opposes v by >= 3 km/day, else None."""
+        speed = hypot(*v)
+        if speed < 1e-9:
+            return None
+        best, best_val = None, 3.0
+        for d in range(4):
+            along = -(vels[d][0] * v[0] + vels[d][1] * v[1]) / speed
+            if along > best_val:
+                best, best_val = Depth(d), along
+        return best
+
+    def _tiny(self, s: JellyfishSnapshot) -> Action:
+        m = s.memory
+        heads = [(m[d >> 1] >> (4 * (d & 1))) & 15 for d in range(4)]
+        mode, slot, count = m[2] & 3, (m[2] >> 2) & 3, m[2] >> 4
+        was_goal, was_pred, esc = m[3] & 1, (m[3] >> 1) & 1, (m[3] >> 2) & 3
+        learned = m[3] >> 4  # bit d set = heading of depth d is stored
+
+        here = int(s.depth)
+        if not (learned >> here) & 1:  # record whatever current we are on
+            heads[here] = round(s.heading * 16 / 360) % 16
+            learned |= 1 << here
+        forced = None
+        if learned != 15 and not s.in_predator_zone:
+            forced = Depth(next(d for d in range(4) if not (learned >> d) & 1))
+        vels = [navigation.velocity(d, h * 22.5) for d, h in zip(Depth, heads)]
+        vels[here] = s.velocity
+
+        breeding = s.reproduction_capacity > 0 and s.season in self.BREEDING_SEASONS
+        inside = s.in_breeding_zone if breeding else s.in_feeding_zone
+        if breeding != bool(was_goal):  # goal switched: forget the old zone
+            mode, count = SEARCH, 0
+
+        if forced is not None:
+            depth = forced
+        elif s.in_predator_zone:
+            if not was_pred:
+                opp = self._opposite(vels, s.velocity) if learned == 15 else None
+                esc = int(opp if opp is not None else Depth.SURFACE)
+            depth = Depth(esc)
+        elif inside:
+            if mode != INSIDE:  # just entered: keep riding the entry current
+                speed = max(hypot(*s.velocity), 5.0)
+                mode, slot, count = INSIDE, here, min(15, ceil(130 / speed))
+            if count > 0:
+                depth, count = Depth(slot), count - 1
+            else:
+                depth = Depth.DEEP
+        elif mode == INSIDE:  # just stepped out: head back
+            opp = self._opposite(vels, s.velocity)
+            if opp is None:  # no current flows back toward the zone
+                mode = SEARCH
+                depth = navigation.sweep((s.year - 1) * 360 + s.day_of_year, vels)
+            else:
+                slot = int(opp)
+                mode, count, depth = RETURN, RETURN_GIVE_UP, opp
+        elif mode == RETURN and count > 0:
+            depth, count = Depth(slot), count - 1
+        else:
+            mode = SEARCH
+            depth = navigation.sweep((s.year - 1) * 360 + s.day_of_year, vels)
+
+        m[0] = heads[0] | (heads[1] << 4)
+        m[1] = heads[2] | (heads[3] << 4)
+        m[2] = mode | (slot << 2) | (count << 4)
+        m[3] = int(breeding) | (int(s.in_predator_zone) << 1) | (esc << 2) | (learned << 4)
+        return Action(depth)
 
     def _sense_only(self, s: JellyfishSnapshot) -> Action:
         """The original memory-free rules, for memory below 8 bytes."""
