@@ -1,5 +1,4 @@
-"""Group 8: dead reckoning, self-calibrating zone estimates and a yearly cycle.
-
+"""
 Summer: be in the feeding zone. Winter: spawn in the breeding zone. In between,
 wait wherever it is safe and leave in time to arrive before the next deadline.
 All state lives in the jellyfish's memory (see memory.py).
@@ -25,12 +24,14 @@ from players.group8.navigation import (
     greedy,
     min_drift,
     plan,
+    safe_anchor,
 )
 
 FIRST_SUMMER_DAY = 91
 FIRST_WINTER_DAY = 271
 MIN_ZONE_SEPARATION = 2 * ZONE_RADIUS
 WAYPOINT_REACHED = 120.0
+EDGE_FRACTION = 0.75
 
 
 class Player8(Player):
@@ -162,7 +163,13 @@ class Player8(Player):
                 days_left = FIRST_WINTER_DAY - s.day_of_year
                 if route.days + traits.margin < days_left:
                     return dwell(state.pos, state.feed, velocities, state.pred)
-            return self._route(state, breed, velocities, traits).depth
+            return self._route(
+                state,
+                breed,
+                velocities,
+                traits,
+                deadline=max(0, FIRST_WINTER_DAY - s.day_of_year - traits.margin),
+            ).depth
 
         # Nothing left to spawn: the next deadline is the start of summer.
         if s.in_feeding_zone and hover:
@@ -176,15 +183,30 @@ class Player8(Player):
                 return dwell(state.pos, breed, velocities, state.pred)
         if s.in_feeding_zone:
             return dwell(state.pos, state.feed, velocities, state.pred)
-        return route.depth
+        return self._route(
+            state,
+            state.feed,
+            velocities,
+            traits,
+            deadline=max(
+                0, (FIRST_SUMMER_DAY - s.day_of_year) % DAYS_PER_YEAR - traits.margin
+            ),
+        ).depth
 
-    def _route(self, state: State, center, velocities: Velocities, traits):
+    def _route(
+        self, state: State, center, velocities: Velocities, traits, deadline=None
+    ):
         """Route to a zone, aiming for whichever part of it is quickest."""
         dx, dy = delta(center, state.pos)
         distance = hypot(dx, dy) or 1.0
         reach = traits.aim * ZONE_RADIUS
         near = (center[0] + dx / distance * reach, center[1] + dy / distance * reach)
         aims = [center, near]
+        # A conservative interior edge leaves room for estimation error.
+        edge = EDGE_FRACTION * ZONE_RADIUS
+        aims.append(
+            (center[0] + dx / distance * edge, center[1] + dy / distance * edge)
+        )
         drift = min_drift(velocities)
         speed = hypot(*drift)
         if speed > 1e-6:  # cannot hover: arriving upstream gives the longest stay
@@ -195,8 +217,23 @@ class Player8(Player):
                 ),
                 center,
             ]
+        # When hovering is possible, favor an arrival on the return-facing side.
+        # Keep the original upstream strategy when currents force drift.
+        if speed <= 1e-6 and state.feed_known:
+            next_center = state.feed if center == (0.0, 0.0) else (0.0, 0.0)
+            rx, ry = delta(center, next_center)
+            length = hypot(rx, ry) or 1.0
+            return_side = (
+                center[0] + edge * rx / length,
+                center[1] + edge * ry / length,
+            )
+            aims.append(return_side)
+            if state.pred is not None:
+                aims.append(safe_anchor(center, state.pred))
         route = plan(state.pos, aims, velocities, state.pred, traits.predator_weight)
-        return route or greedy(state.pos, center, velocities)
+        if route is None:
+            return greedy(state.pos, center, velocities)
+        return route
 
     def _seek_feeding(self, state: State, velocities: Velocities, traits) -> int:
         if state.feed_known:
