@@ -1,4 +1,5 @@
 import random
+from itertools import pairwise
 from math import ceil, cos, hypot, sin, tau
 
 from core.action import Action
@@ -81,6 +82,8 @@ class Player10(Player):
         # one wrong chart or route dooms it all. An occasional random depth
         # spreads them out. The chart stays right: it integrates the actual
         # drift (`s.velocity`), not the depth we chose.
+        if self._one_way([chart.heading(d, self.layout) for d in Depth]):
+            return self._sense_only(s)
         if self.rng.random() < self.EXPLORE_PROB and not s.in_predator_zone:
             return Action(self.rng.choice(tuple(Depth)))
         vels = self._velocities(s, chart)
@@ -139,6 +142,20 @@ class Player10(Player):
             return self.ESCAPE
         day_index = (s.year - 1) * 360 + s.day_of_year
         return navigation.sweep(day_index, vels)
+
+    # If all four currents point within a narrow cone (the largest gap
+    # between neighbouring headings is at least this many degrees, i.e. a
+    # spread of 90 degrees or less), we cannot hold position or move sideways
+    # in any useful way, and the chart's hold/steer logic loses to the simple
+    # rules. A half-plane (gap >= 180) is too loose: it fires on about half of
+    # all oceans, and the chart wins most of those by wrapping the torus.
+    ONE_WAY_GAP = 270.0
+
+    @classmethod
+    def _one_way(cls, headings: list[float]) -> bool:
+        h = sorted(x % 360 for x in headings)
+        gaps = [b - a for a, b in pairwise(h)] + [h[0] + 360 - h[-1]]
+        return max(gaps) >= cls.ONE_WAY_GAP
 
     @staticmethod
     def _opposite(vels, v) -> Depth | None:
@@ -209,6 +226,8 @@ class Player10(Player):
         else:
             mode = SEARCH
             depth = navigation.sweep((s.year - 1) * 360 + s.day_of_year, vels)
+        if forced is None and self._one_way([h * 22.5 for h in heads]):
+            depth = self._sense_only(s).depth
 
         m[0] = heads[0] | (heads[1] << 4)
         m[1] = heads[2] | (heads[3] << 4)

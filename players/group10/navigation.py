@@ -64,7 +64,11 @@ def velocity(depth: Depth, heading: float) -> Point:
 
 
 # ------------------------------------------------------------------ planning
-_PHI = 0.6180339887498949
+# sqrt(2) - 1. This must NOT be the golden ratio that `dead_reckoning` uses to
+# dither position rounding: with the same sequence, the leg chosen each day is
+# correlated with the rounding direction, and the position error accumulates
+# (about 45 km after a year at 8 bytes, instead of about 10 km).
+_PHI = 0.41421356237309515
 # Days of travel a route "saves" by keeping yesterday's current. Without it,
 # two near-equal routes with different first moves can take turns winning
 # and the jellyfish dithers in place.
