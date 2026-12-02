@@ -6,8 +6,10 @@ Coordinates are relative to the founder's origin, with north-positive Y.
 """
 
 from math import ceil, cos, radians, sin
+from random import Random
 
 from core.action import Action
+from core.constants import DAYS_PER_SEASON, DAYS_PER_YEAR
 from core.depth import Depth
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
@@ -30,6 +32,7 @@ from players.group9.memory import (
     PREDATOR_SEEN,
     REQUIRED_MEMORY,
     ROUTE_MEMORY,
+    SEARCH_PHASE_SLOT,
     ZONE_FLAGS,
     FieldOffsets,
     clear_route,
@@ -43,7 +46,6 @@ DEPTHS = tuple(Depth)
 OBSERVATION_INTERVAL_DAYS = 5
 ZONE_MEMBERSHIP_MASK = 7
 CENTER_REPLAN_DISTANCE_KM = 40
-ARRIVAL_DISTANCE_KM = 70
 PREDATOR_CLEARANCE_KM = 215
 PREDATOR_HOLDING_PENALTY = 1000
 SEARCH_SWEEP_DAYS = 25
@@ -174,16 +176,17 @@ def navigate(
     offsets: FieldOffsets,
     velocities: list[Point],
     predator: Point | None,
+    lifetime_days: int,
 ) -> Depth:
     breeding = wants_to_breed(snapshot)
     x_key, y_key = (
         (CENTER_BREED_X, CENTER_BREED_Y) if breeding else (CENTER_FEED_X, CENTER_FEED_Y)
     )
-    target = (
+    center = (
         read_float(snapshot.memory, *offsets[x_key]),
         read_float(snapshot.memory, *offsets[y_key]),
     )
-    target = safe_anchor(target, predator)
+    target = safe_anchor(center, predator)
     memory, plan_offset = snapshot.memory, offsets[ROUTE_MEMORY][0]
     goal = 2 if breeding else 1
     if memory[plan_offset] != goal:
@@ -191,7 +194,7 @@ def navigate(
 
     in_zone = snapshot.in_breeding_zone if breeding else snapshot.in_feeding_zone
     # Reassess immediately on reaching useful water; do not blindly finish a trip.
-    if in_zone or distance(position, target) < ARRIVAL_DISTANCE_KM:
+    if in_zone:
         memory[plan_offset + 2] = memory[plan_offset + 4] = 0
 
         def holding_cost(depth):
@@ -210,7 +213,10 @@ def navigate(
         return min(DEPTHS, key=holding_cost)
 
     if memory[plan_offset + 2] == memory[plan_offset + 4] == 0:
-        plan = travel_plan(position, target, velocities, predator)
+        season_end = DAYS_PER_YEAR if breeding else 2 * DAYS_PER_SEASON
+        season_left = (season_end - snapshot.day_of_year) % DAYS_PER_YEAR
+        deadline = min(season_left, max(0, lifetime_days - snapshot.age_days - 1))
+        plan = travel_plan(position, center, velocities, predator, deadline=deadline)
         if plan is not None:
             memory[plan_offset + 1 : plan_offset + 5] = bytes(plan)
     for depth_slot, remaining_slot in ((1, 2), (3, 4)):
@@ -235,7 +241,9 @@ def navigate(
     )
 
 
-def search_depth(snapshot: JellyfishSnapshot, velocities: list[Point]) -> Depth:
+def search_depth(
+    snapshot: JellyfishSnapshot, velocities: list[Point], phase_slot: int, rng: Random
+) -> Depth:
     surface = velocities[0]
     sideways = [abs(surface[0] * vy - surface[1] * vx) / 40 for vx, vy in velocities]
     secondary = max(range(1, 4), key=lambda depth: sideways[depth])
@@ -243,7 +251,12 @@ def search_depth(snapshot: JellyfishSnapshot, velocities: list[Point]) -> Depth:
         MAXIMUM_SIDEWAYS_DAYS,
         ceil(SEARCH_LANE_SPACING_KM / max(0.001, sideways[secondary])),
     )
-    phase = max(0, snapshot.age_days - 3) % (SEARCH_SWEEP_DAYS + shift_days)
+    cycle_days = SEARCH_SWEEP_DAYS + shift_days
+    if not snapshot.memory[phase_slot]:
+        snapshot.memory[phase_slot] = 1 + rng.randrange(cycle_days)
+    phase = (
+        max(0, snapshot.age_days - 3) + snapshot.memory[phase_slot] - 1
+    ) % cycle_days
     return Depth.SURFACE if phase < SEARCH_SWEEP_DAYS else DEPTHS[secondary]
 
 
@@ -259,7 +272,9 @@ def update_position(snapshot: JellyfishSnapshot, offsets: FieldOffsets) -> Point
         snapshot.birth_day_of_year,
     ) != (1, 1)
     if newborn_first_turn:
-        clear_route(memory, offsets[ROUTE_MEMORY][0])
+        plan_offset = offsets[ROUTE_MEMORY][0]
+        clear_route(memory, plan_offset)
+        memory[plan_offset + SEARCH_PHASE_SLOT] = 0
     elif snapshot.age_days > 0:
         position = (
             (position[0] + snapshot.velocity[0]) % 1000,
@@ -298,7 +313,14 @@ class Player9(CompactPolicy):
                 ),
             )
         elif memory[0] & FOOD_SEEN:
-            depth = navigate(snapshot, position, offsets, velocities, predator)
+            depth = navigate(
+                snapshot, position, offsets, velocities, predator, self.lifetime_days
+            )
         else:
-            depth = search_depth(snapshot, velocities)
+            depth = search_depth(
+                snapshot,
+                velocities,
+                offsets[ROUTE_MEMORY][0] + SEARCH_PHASE_SLOT,
+                self.rng,
+            )
         return Action(depth)

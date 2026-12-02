@@ -31,7 +31,7 @@ from core.runner import spawn_points
 from core.stats import GroupStats
 from players.group3.memory import Mode, ZoneIndex, read_memory
 from players.group3.player import Player3
-from players.group3.strategies import STRATEGY_NAMES
+from players.group3.strategies import CORE_STRATEGY_NAMES
 
 RESULTS_DIRECTORY = Path(__file__).resolve().parent / "results"
 FRIENDLY_HEADINGS = {
@@ -216,8 +216,8 @@ SCENARIOS: dict[str, dict] = {
 
 def all_switch_combinations() -> list[str]:
     variants = ["baseline"]
-    for width in range(1, len(STRATEGY_NAMES) + 1):
-        for names in itertools.combinations(STRATEGY_NAMES, width):
+    for width in range(1, len(CORE_STRATEGY_NAMES) + 1):
+        for names in itertools.combinations(CORE_STRATEGY_NAMES, width):
             variants.append("+".join(names) if len(names) < 4 else "full")
     return variants
 

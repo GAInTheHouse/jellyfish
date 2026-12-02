@@ -1,0 +1,11 @@
+{
+    "feeding": [200, 200],
+    "breeding": [800, 800],
+    "predator": [500, 500],
+    "currents": {
+        "surface": 135,
+        "shallow": 135,
+        "medium": 135,
+        "deep": 135
+    }
+}

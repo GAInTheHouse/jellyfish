@@ -179,6 +179,10 @@ class OceanUI:
         self.drag_view = (0.0, 0.0)
         self.dragged = False
 
+        self._cell_key: tuple | None = None  # hover-tooltip cache
+        self._cell_jellies: list[Jellyfish] = []
+        self.step_times: list[float] = []  # recent step timestamps, for "actual" speed
+
         self.layout(*self.screen.get_size())
 
     def layout(self, win_w: int, win_h: int) -> None:
@@ -281,14 +285,26 @@ class OceanUI:
         for _ in range(steps):
             self.step_once()
             if perf_counter() - t0 > STEP_BUDGET_S or self.engine.finished:
-                self.acc = 1.0 if self.engine.finished else 0.0
+                # can't keep up: drop the backlog and draw today's positions
+                self.acc = 1.0
                 break
         if self.tps > 30:
             self.acc = 1.0  # too fast to interpolate meaningfully
 
+    @property
+    def actual_tps(self) -> float:
+        """Days per second actually simulated over the last ~2 seconds."""
+        now = perf_counter()
+        recent = [x for x in self.step_times if now - x < 2.0]
+        self.step_times = recent
+        if len(recent) < 2:
+            return 0.0
+        return (len(recent) - 1) / max(1e-6, recent[-1] - recent[0])
+
     def step_once(self) -> None:
         self.engine.step()
         now = perf_counter()
+        self.step_times.append(now)
         busy = sum(len(g.alive) for g in self.engine.groups) > 600
         for e in self.engine.events:
             if e.kind not in ("predator", "birth") or e.group in self.hidden:
@@ -558,31 +574,64 @@ class OceanUI:
             self.chip(self.fonts.body_bold, label, centre, clamp=inner)
 
     def draw_jellies(self) -> None:
+        """Hot path when populations are large: screen positions are computed
+        inline (no helper calls per jellyfish) and drawn with one batched
+        `blits` call per depth layer."""
         visible = [
             g for g in self.engine.groups if g.index not in self.hidden and g.alive
         ]
         lod = sum(len(g.alive) for g in visible) > LOD_THRESHOLD and self.zoom < 2
-        blit = self.screen.blit
         bank = self.sprites
         o = self.ocean
         pad = 40 * self.cv.s
+        size, half = c.OCEAN_SIZE, c.OCEAN_SIZE / 2
+        f = min(1.0, self.acc)
+        moving = f < 1.0
+        vx, vy, kz = self.view_x, self.view_y, self.kz
+        cut = self.span + (size - self.span) / 2
+        lo_x, hi_x = o.x - pad, o.right + pad
+        lo_y, hi_y = o.y - pad, o.bottom + pad
+        blits = self.screen.blits
 
         # deep first so surface jellyfish are drawn on top
         for depth in reversed(list(Depth)):
             if self.layer is not None and depth != self.layer:
                 continue
+            batch = []
+            add = batch.append
             for g in visible:
                 if lod:
                     surf = bank.dot(g.index, depth)
                     ax = ay = surf.get_width() / 2
                 else:
                     surf, (ax, ay) = bank.jelly(g.index, depth)
+                ox, oy = o.x - ax, o.y - ay
                 for j in g.alive:
                     if j.depth != depth:
                         continue
-                    px, py = self.kxy(*self.interp(j))
-                    if -pad < px - o.x < o.w + pad and -pad < py - o.y < o.h + pad:
-                        blit(surf, (round(px - ax), round(py - ay)))
+                    x, y = j.x, j.y
+                    if moving:  # slide from yesterday's spot, the short way round
+                        dx = x - j.prev_x
+                        if dx > half:
+                            dx -= size
+                        elif dx < -half:
+                            dx += size
+                        dy = y - j.prev_y
+                        if dy > half:
+                            dy -= size
+                        elif dy < -half:
+                            dy += size
+                        x, y = j.prev_x + dx * f, j.prev_y + dy * f
+                    rx = (x - vx) % size
+                    if rx > cut:
+                        rx -= size
+                    ry = (y - vy) % size
+                    if ry > cut:
+                        ry -= size
+                    sx, sy = ox + rx * kz, oy + ry * kz
+                    if lo_x < sx < hi_x and lo_y < sy < hi_y:
+                        add((surf, (int(sx), int(sy))))
+            blits(batch, doreturn=False)
 
         if self.selected is not None and self.selected.alive:
             s = self.cv.s
@@ -694,11 +743,20 @@ class OceanUI:
         return int(x // self.cell_km), int(y // self.cell_km)
 
     def jellies_in_cell(self, cell: tuple[int, int]) -> list[Jellyfish]:
-        out = []
-        for j in self.visible_jellies():
-            x, y = self.interp(j)
-            if int(x // self.cell_km) == cell[0] and int(y // self.cell_km) == cell[1]:
-                out.append(j)
+        """Jellyfish whose current position is in `cell`. Scanning every
+        jellyfish is slow at large populations, so the answer is cached until
+        the day, the cell or the filters change."""
+        key = (cell, self.cell_km, self.engine.t, self.layer, frozenset(self.hidden))
+        if key == self._cell_key:
+            return self._cell_jellies
+        k = self.cell_km
+        cx, cy = cell
+        out = [
+            j
+            for j in self.visible_jellies()
+            if int(j.x // k) == cx and int(j.y // k) == cy
+        ]
+        self._cell_key, self._cell_jellies = key, out
         return out
 
     def draw_hover_cell(self) -> None:
@@ -897,6 +955,9 @@ class OceanUI:
             status = f"Paused  ({self.tps} days/s, SPACE to play)"
         else:
             status = f"Playing at {self.tps} days/s"
+            real = self.actual_tps
+            if real and real < 0.8 * self.tps:
+                status += f"  (actual {real:.0f}: too many jellyfish)"
         cv.text(f.body_bold, status, topleft=(x0, b + 36))
 
         bar = (x0, b + 62, w, 8)
