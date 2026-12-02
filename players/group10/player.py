@@ -145,11 +145,13 @@ class Player10(Player):
 
     # If all four currents point within a narrow cone (the largest gap
     # between neighbouring headings is at least this many degrees, i.e. a
-    # spread of 90 degrees or less), we cannot hold position or move sideways
+    # spread of 60 degrees or less), we cannot hold position or move sideways
     # in any useful way, and the chart's hold/steer logic loses to the simple
-    # rules. A half-plane (gap >= 180) is too loose: it fires on about half of
-    # all oceans, and the chart wins most of those by wrapping the torus.
-    ONE_WAY_GAP = 270.0
+    # rules (seed 2: spread 49 degrees). The chart still wins at spreads of
+    # 105 degrees and up. Stored headings are rounded to 22.5 or 45 degrees,
+    # so a 90 degree cut-off misfired (seed 4, true spread 105, read as 90).
+    # A half-plane test (gap >= 180) fires on about half of all oceans.
+    ONE_WAY_GAP = 300.0
 
     @classmethod
     def _one_way(cls, headings: list[float]) -> bool:
