@@ -20,7 +20,17 @@ SPREAD = [nav.velocity(d, h) for d, h in zip(nav.DEPTHS, (45, 135, 225, 315))]
 NORTHISH = [nav.velocity(d, h) for d, h in zip(nav.DEPTHS, (344, 341, 20, 31))]
 
 
-def simulate(goal, vels, predator=None, tell=True, max_days=400):
+@pytest.fixture
+def point_goals(monkeypatch):
+    """Aim at the exact goal point, as most tests here measure arrival at it.
+
+    In the game the goal is a zone, and `nav.AIM_SLACK_KM` lets a route stop
+    short of its centre (see `test_one_way_goal_does_not_cost_a_lap`).
+    """
+    monkeypatch.setattr(nav, "AIM_SLACK_KM", 0.0)
+
+
+def simulate(goal, vels, predator=None, tell=True, max_days=400, arrive_km=25):
     """Follow `steer` day by day from the origin.
 
     Returns (days taken, final distance, days started inside the predator
@@ -30,7 +40,7 @@ def simulate(goal, vels, predator=None, tell=True, max_days=400):
     x, y, exposed = 0.0, 0.0, 0
     for day in range(max_days):
         rel = (nav._wrap(goal[0] - x), nav._wrap(goal[1] - y))
-        if hypot(*rel) < 25:
+        if hypot(*rel) < arrive_km:
             return day, hypot(*rel), exposed
         pred = None
         if predator is not None:
@@ -43,7 +53,7 @@ def simulate(goal, vels, predator=None, tell=True, max_days=400):
 
 
 @pytest.mark.parametrize("vels", [SPREAD, NORTHISH], ids=["spread", "northish"])
-def test_steer_reaches_random_goals(vels):
+def test_steer_reaches_random_goals(vels, point_goals):
     rng = random.Random(0)
     for _ in range(50):
         goal = (rng.uniform(-500, 500), rng.uniform(-500, 500))
@@ -53,14 +63,14 @@ def test_steer_reaches_random_goals(vels):
         assert days <= nav.plan(goal, vels).days + 5
 
 
-def test_plan_uses_torus_wrap():
+def test_plan_uses_torus_wrap(point_goals):
     # Straight south is unreachable with only north-going currents, unless
     # we go north around the torus.
     route = nav.plan((0.0, 100.0), NORTHISH)
     assert route is not None
 
 
-def test_route_detours_around_predator():
+def test_route_detours_around_predator(point_goals):
     # Goal due east; the predator zone sits right on the straight line.
     goal, predator = (500.0, 0.0), (250.0, 0.0)
     _, _, straight = simulate(goal, SPREAD, predator, tell=False)
@@ -69,20 +79,31 @@ def test_route_detours_around_predator():
     assert straight > 0 and exposed < straight / 2
 
 
-def test_predator_off_route_changes_nothing():
+def test_predator_off_route_changes_nothing(point_goals):
     goal = (500.0, 0.0)
     far = (0.0, 500.0)
     assert nav.plan(goal, SPREAD, far) == nav.plan(goal, SPREAD)
 
 
 @pytest.mark.parametrize("vels", [SPREAD, NORTHISH], ids=["spread", "northish"])
-def test_steer_with_predator_still_arrives(vels):
+def test_steer_with_predator_still_arrives(vels, point_goals):
     rng = random.Random(2)
     for _ in range(30):
         goal = (rng.uniform(-500, 500), rng.uniform(-500, 500))
         predator = (rng.uniform(-500, 500), rng.uniform(-500, 500))
         _, dist, _ = simulate(goal, vels, predator)
         assert dist < 25
+
+
+def test_one_way_goal_does_not_cost_a_lap():
+    # Bearing 326 degrees: just west of every NORTHISH current (341-31), so
+    # hitting the point exactly takes a lap around the torus. The shallow
+    # current passes within ~90 km of it, well inside the 200 km zone.
+    goal = (-200.0, -300.0)
+    route = nav.plan(goal, NORTHISH)
+    assert route is not None and route.days < 20
+    _, dist, _ = simulate(goal, NORTHISH, max_days=25, arrive_km=nav.AIM_SLACK_KM)
+    assert dist < nav.AIM_SLACK_KM
 
 
 def test_hold_stays_near_point():

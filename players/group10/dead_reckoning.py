@@ -135,12 +135,13 @@ class Layout:
     def zone_cell_km(self, zone: str) -> float:
         return self.cell_km[zone]
 
+
 TINY6 = Layout(pos_bits=6, mark_bits=4, pred_bits=3, heading_bits=3)  # 48 bits -> 6 B
 TINY7 = Layout(pos_bits=6, mark_bits=4, pred_bits=4, heading_bits=3)  # 50 bits -> 7 B
 SMALL = Layout(pos_bits=8, mark_bits=5, pred_bits=5, heading_bits=4)  # 8 bytes
 MEDIUM = Layout(pos_bits=10, mark_bits=8, pred_bits=7, heading_bits=6)  # 12 bytes
 LARGE = Layout(pos_bits=16, mark_bits=12, pred_bits=10, heading_bits=8)  # 17 bytes
-_LAYOUTS = (LARGE, MEDIUM, SMALL, TINY7, TINY6) # richest first
+_LAYOUTS = (LARGE, MEDIUM, SMALL, TINY7, TINY6)  # richest first
 
 
 def layout_for(memory_size: int) -> Layout | None:

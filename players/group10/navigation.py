@@ -180,27 +180,55 @@ def _pairs(vels: list[Point]):
     return out
 
 
-def _solve(gx: float, gy: float, pair) -> Route | None:
+# A route may end up to AIM_SLACK_KM from the goal point (the goal is a zone of
+# radius 200 km, not a point) when that saves at least SLACK_MIN_SAVING days.
+# Without it, in an ocean whose currents all point one way, a goal just outside
+# the cone the currents span costs one more lap around the torus, and the small
+# daily errors of stored headings keep pushing the goal just outside the cone:
+# on seed 2 the planner chased laps for a whole year and never fed.
+AIM_SLACK_KM = 100.0
+SLACK_MIN_SAVING = 10.0
+
+
+def _solve(gx: float, gy: float, pair, slack: bool = False) -> Route | None:
     di, vi, dj, vj, det = pair
     a = (gx * vj[1] - gy * vj[0]) / det
     b = (vi[0] * gy - vi[1] * gx) / det
     if a < -1e-9 or b < -1e-9:
-        return None
+        if not slack or (a < -1e-9 and b < -1e-9):
+            return None
+        # Just outside the cone: ride the one current whose ray passes
+        # closest, if it passes within the slack.
+        d, v = (dj, vj) if a < 0 else (di, vi)
+        t = (gx * v[0] + gy * v[1]) / (v[0] ** 2 + v[1] ** 2)
+        if t <= 0 or hypot(gx - t * v[0], gy - t * v[1]) > AIM_SLACK_KM:
+            return None
+        legs = ((di, 0.0), (dj, t)) if d == dj else ((di, t), (dj, 0.0))
+        return Route(t, legs, "mix")
     return Route(
         max(a, 0.0) + max(b, 0.0), ((di, max(a, 0.0)), (dj, max(b, 0.0))), "mix"
     )
 
 
 def _fastest(goal: Point, pairs) -> Route | None:
+    exact = _nearest(goal, pairs, False, float("inf"))
+    limit = exact.days - SLACK_MIN_SAVING if exact else float("inf")
+    return _nearest(goal, pairs, True, limit) or exact
+
+
+def _nearest(goal: Point, pairs, slack: bool, limit: float) -> Route | None:
+    """Fastest route under `limit` days (with or without aim slack)."""
     best: Route | None = None
     for shift, ox, oy in _IMAGES:
         # |goal| <= half diagonal, so this image is at least this many days away.
-        if best is not None and (shift - _HALF_DIAGONAL) / _MAX_SPEED >= best.days:
+        bound = best.days if best is not None else limit
+        if (shift - _HALF_DIAGONAL) / _MAX_SPEED >= bound:
             break
         for pair in pairs:
-            route = _solve(goal[0] + ox, goal[1] + oy, pair)
-            if route is not None and (best is None or route.days < best.days):
+            route = _solve(goal[0] + ox, goal[1] + oy, pair, slack)
+            if route is not None and route.days < min(limit, bound):
                 best = route
+                bound = route.days
     return best
 
 

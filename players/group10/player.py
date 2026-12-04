@@ -56,7 +56,6 @@ class Player10(Player):
         # Depends only on the memory size, never on a particular jellyfish.
         self.layout = dead_reckoning.layout_for(memory_size)
         self._tiny_ok = memory_size >= 4
-    
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
         if self.layout is None:
@@ -206,7 +205,7 @@ class Player10(Player):
             depth = forced
         elif s.in_predator_zone:
             depth = Depth.SURFACE
-            mode, count = SEARCH, 0 
+            mode, count = SEARCH, 0
         elif inside:
             if mode != INSIDE:  # just entered: keep riding the entry current
                 speed = max(hypot(*s.velocity), 5.0)
