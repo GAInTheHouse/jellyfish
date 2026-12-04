@@ -106,6 +106,30 @@ def test_one_way_goal_does_not_cost_a_lap():
     assert dist < nav.AIM_SLACK_KM
 
 
+def test_safe_target_moves_away_from_predator():
+    goal = (100.0, 0.0)
+    # Far from the predator: unchanged.
+    assert nav.safe_target(goal, (100.0, 400.0)) == goal
+    assert nav.safe_target(goal, None) == goal
+    # 150 km from it: pushed straight away, to SAFE_HOLD_KM from its centre.
+    x, y = nav.safe_target(goal, (100.0, 150.0))
+    assert x == pytest.approx(100.0) and y == pytest.approx(150.0 - nav.SAFE_HOLD_KM)
+    # Never more than MAX_HOLD_SHIFT_KM from the stored point.
+    x, y = nav.safe_target(goal, (100.0, 50.0))
+    assert hypot(x - 100.0, y) == pytest.approx(nav.MAX_HOLD_SHIFT_KM)
+
+
+def test_escape_leaves_predator_zone_fastest():
+    # Predator centre 50 km north-east. Backing out on medium (south-west,
+    # 10 km/day) takes ~14 days; cutting across on surface (north-east,
+    # 40 km/day) takes ~7, and every day inside costs the same risk.
+    assert nav.escape(SPREAD, (35.0, -35.0)) == Depth.SURFACE
+    # Predator centre 150 km north, so we are near its southern edge: surface
+    # (north-east) runs across it (~8 days), medium backs out slowly (~9),
+    # shallow (south-east, 20 km/day) is out in ~4.
+    assert nav.escape(SPREAD, (0.0, -150.0)) == Depth.SHALLOW
+
+
 def test_hold_stays_near_point():
     x, y, worst = 0.0, 0.0, 0.0
     for _ in range(180):

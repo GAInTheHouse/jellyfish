@@ -311,6 +311,51 @@ def hold(goal: Point, vels: list[Point]) -> Depth:
     return best_depth
 
 
+# Hold this far from the predator centre (its 200 km radius plus about one
+# surface day of drift), moving the hold point at most this far from the
+# stored zone point (zones have a 200 km radius, and the estimate is rough).
+SAFE_HOLD_KM = ZONE_RADIUS + 40.0
+MAX_HOLD_SHIFT_KM = 130.0
+
+
+def safe_target(goal: Point, predator: Point | None) -> Point:
+    """`goal`, pushed straight away from the predator if it is too close.
+
+    One step instead of `Player10._relocate`'s 40 km hops, each of which
+    first costs a day inside the predator zone.
+    """
+    if predator is None:
+        return goal
+    dx, dy = _wrap(goal[0] - predator[0]), _wrap(goal[1] - predator[1])
+    dist = hypot(dx, dy)
+    shift = min(SAFE_HOLD_KM - dist, MAX_HOLD_SHIFT_KM)
+    if shift <= 0 or dist < 1e-9:
+        return goal
+    return goal[0] + shift * dx / dist, goal[1] + shift * dy / dist
+
+
+def escape(vels: list[Point], predator: Point) -> Depth:
+    """Depth that leaves the predator zone (plus berth) in the fewest days.
+
+    Every day inside costs the same risk, so this may cut straight across
+    on a fast current rather than back out slowly.
+    """
+    cx, cy = predator
+    r2 = _PREDATOR_BERTH_KM**2
+
+    def days_out(d: Depth) -> float:
+        vx, vy = vels[d]
+        vv = vx * vx + vy * vy
+        if vv < 1e-9:
+            return float("inf")
+        # Smallest t > 0 with |c - t v| = r.
+        cv = cx * vx + cy * vy
+        disc = cv * cv - vv * (cx * cx + cy * cy - r2)
+        return (cv + sqrt(max(disc, 0.0))) / vv
+
+    return min(DEPTHS, key=days_out)
+
+
 def steer(
     goal: Point,
     vels: list[Point],
