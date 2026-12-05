@@ -1,0 +1,746 @@
+"""Adaptive strategy for Player 6: one memory layout that grows with every byte.
+
+See DESIGN.md. The layout depends only on the memory size, so it is computed
+once per player; every jellyfish's own state lives in its memory.
+
+Memory is a little-endian bit field (the "header"), followed, when it fits,
+by a byte-aligned grid of 1-bit cells ("predator sensed here").
+
+Hint mode (1-2 bytes), byte 0:
+    bits 0-1 feeding hint, 2-3 breeding hint, 4-5 exit hint,
+    bit 6 was in target yesterday, bit 7 feeding hint known
+    byte 1 (2 bytes only): heading of each depth's current, 2 bits each
+
+Vector mode (3+ bytes), in order:
+    leftover x (r), leftover y (r), flags (feed found [, predator known]
+    [, inside predator pass]), vectors of 2 x v bits each (feeding,
+    breeding [, predator] [, predator entry point] [, grid origin]),
+    headings 4 x h, gene g
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import cos, floor, hypot, isqrt, radians, sin, sqrt
+
+from core.depth import Depth
+from core.seasons import Season
+from core.snapshot import JellyfishSnapshot
+from players.group6.compact import CompactBrain
+
+_WORLD = 1000.0
+_RADIUS = 200.0
+_DEPTHS = tuple(Depth)
+_SPEEDS = tuple(depth.speed for depth in _DEPTHS)
+_SLOW_FIRST = tuple(sorted(_DEPTHS, key=lambda d: d.speed))
+_FEEDING, _BREEDING, _PREDATOR, _EDGE = range(4)
+
+# bytes -> (vector bits, leftover bits, heading bits, predator vector)
+_TABLE = {
+    3: (5, 1, 0, False),
+    4: (7, 1, 0, False),
+    5: (8, 3, 0, False),
+    6: (8, 3, 2, False),
+    7: (9, 3, 3, False),
+    8: (6, 3, 5, True),  # predator vector beats precision (fix 1)
+    9: (7, 2, 6, True),
+    10: (8, 3, 6, True),
+    11: (9, 4, 6, True),
+    12: (10, 3, 7, True),
+}
+_PLANNER_HEADING_BITS = 5
+_MIN_GRID_CELLS = 16  # 4 x 4 cells of 250 km
+_MAX_GENE = 8
+
+
+@dataclass(frozen=True)
+class Layout:
+    memory: int
+    hints: bool = False
+    v: int = 0
+    r: int = 0
+    h: int = 0
+    predator: bool = False
+    edge: bool = False
+    grid_x: int = 0  # grid columns (0 = no grid)
+    grid_y: int = 0
+    gene: int = 0  # bits for the caution gene
+    gene2: int = 0  # bits for the restlessness gene
+
+    @property
+    def vectors(self) -> int:
+        return 2 + self.predator + self.edge
+
+    @property
+    def flags(self) -> int:
+        return 1 + self.predator + self.edge
+
+    @property
+    def header_bits(self) -> int:
+        if self.hints:
+            return 8 + 4 * self.h
+        return (
+            2 * self.r
+            + self.flags
+            + 2 * self.v * self.vectors
+            + 4 * self.h
+            + self.gene
+            + self.gene2
+        )
+
+    @property
+    def header_bytes(self) -> int:
+        return (self.header_bits + 7) // 8
+
+
+def _bits(v, r, h, predator, edge) -> int:
+    vectors = 2 + predator + edge
+    return 2 * r + 1 + predator + edge + 2 * v * vectors + 4 * h
+
+
+def _genes(slack: int) -> tuple[int, int]:
+    first = min(_MAX_GENE, slack)
+    return first, min(_MAX_GENE, slack - first)
+
+
+def make_layout(memory: int) -> Layout:
+    """The layout for a memory size. Every byte adds or widens something."""
+    total = 8 * memory
+    if memory <= 2:
+        return Layout(memory, hints=True, h=2 if memory == 2 else 0)
+    if memory in _TABLE:
+        v, r, h, predator = _TABLE[memory]
+        gene, gene2 = _genes(total - _bits(v, r, h, predator, False))
+        return Layout(memory, v=v, r=r, h=h, predator=predator, gene=gene, gene2=gene2)
+
+    v, r, h, edge = 10, 3, 7, False
+    while True:
+        if h < 8 and _bits(v, r, h + 1, True, edge) <= total:
+            h += 1
+        elif r < 4 and _bits(v, r + 1, h, True, edge) <= total:
+            r += 1
+        elif v < 12 and _bits(v + 1, r, h, True, edge) <= total:
+            v += 1
+        elif not edge and _bits(v, r, h, True, True) <= total:
+            edge = True
+        else:
+            break
+
+    # The grid takes every whole byte after the header; the header's last
+    # partial byte goes to the genes.
+    used = _bits(v, r, h, True, edge)
+    start = (used + 7) // 8
+    cells = 8 * (memory - start)
+    grid_x = grid_y = 0
+    if cells >= _MIN_GRID_CELLS:
+        grid_y = isqrt(cells)
+        grid_x = cells // grid_y
+        room = 8 * start
+    else:
+        room = total
+    gene, gene2 = _genes(room - used)
+    return Layout(
+        memory,
+        v=v,
+        r=r,
+        h=h,
+        predator=True,
+        edge=edge,
+        grid_x=grid_x,
+        grid_y=grid_y,
+        gene=gene,
+        gene2=gene2,
+    )
+
+
+class AdaptiveBrain(CompactBrain):
+    """Decides a depth from a memory laid out by `make_layout`."""
+
+    hint_explore_chance = 0.03  # per day, leave a hinted depth to explore
+    gene_mutation_chance = 0.25
+    grid_penalty = 1.5  # in units of the predator penalty
+    hold_radius_km = 60.0  # 3-7 B: inside the target, keep a current this close
+    min_progress = 0.3  # 3-7 B: keep a current if this share of it helps
+    explore_scale = 1.0  # multiplies explore_switch_chance
+    route_check = True  # travelling: detour round a predator zone on the route
+    slow_hover = False  # inside the target, only ever switch to slow currents
+    route_margin_km = 40.0  # how far outside the predator zone the detour goes
+
+    def __init__(self, rng, memory_size: int) -> None:
+        super().__init__(rng)
+        layout = self.layout = make_layout(memory_size)
+        self._planner = layout.h >= _PLANNER_HEADING_BITS and not layout.hints
+        if layout.hints:
+            return
+        v, r = layout.v, layout.r
+        self._fine_bits = v + r
+        self._fine_mask = (1 << self._fine_bits) - 1
+        self._fine_per_km = (1 << self._fine_bits) / _WORLD
+        self._v_mask = (1 << v) - 1
+        self._r_mask = (1 << r) - 1
+        self._flag_at = 2 * r
+        self._vec_at = 2 * r + layout.flags
+        self._head_at = self._vec_at + 2 * v * layout.vectors
+        self._gene_at = self._head_at + 4 * layout.h
+        self._gene2_at = self._gene_at + layout.gene
+        names = [_FEEDING, _BREEDING]
+        names += [_PREDATOR] * layout.predator + [_EDGE] * layout.edge
+        self._slot = {name: i for i, name in enumerate(names)}
+        flagged = [_FEEDING] + [_PREDATOR] * layout.predator + [_EDGE] * layout.edge
+        self._known_flag = {name: 1 << i for i, name in enumerate(flagged)}
+
+    # ------------------------------------------------------------- headings
+    def _velocity_table(self, headings: int):
+        table = self._velocities.get(headings)
+        if table is None:
+            h = self.layout.h
+            mask, codes = (1 << h) - 1, 1 << h
+            entries = []
+            for index in range(4):
+                angle = radians(((headings >> (h * index)) & mask) * 360 / codes)
+                speed = _SPEEDS[index]
+                entries.append((speed * sin(angle), -speed * cos(angle)))
+            table = self._velocities[headings] = tuple(entries)
+        return table
+
+    @staticmethod
+    def _sampling(s: JellyfishSnapshot) -> Depth | None:
+        """Founders ride each current once in their first days."""
+        if s.birth_year == 1 and s.birth_day_of_year == 1 and s.age_days < 3:
+            return _DEPTHS[s.age_days + 1]
+        return None
+
+    # ---------------------------------------------------------------- genes
+    @staticmethod
+    def _signed(value: int, width: int) -> int:
+        return value - (1 << width) if width and value >> (width - 1) else value
+
+    def _mutate(self, value: int, width: int) -> int:
+        if not width or self.rng.random() >= self.gene_mutation_chance:
+            return value
+        step = max(1, (1 << width) >> 4)
+        limit = 1 << (width - 1)
+        signed = self._signed(value, width) + (
+            step if self.rng.random() < 0.5 else -step
+        )
+        return max(-limit, min(limit - 1, signed)) & ((1 << width) - 1)
+
+    def _factor(self, value: int, width: int) -> float:
+        """A gene as a factor between 0.5 and 1.5 (1.0 for zeroed memory)."""
+        return 1.0 + self._signed(value, width) / (1 << width) if width else 1.0
+
+    # -------------------------------------------------------------- decide
+    def choose_depth(self, s: JellyfishSnapshot) -> Depth:
+        if self.layout.hints:
+            return self._hint_depth(s)
+        return self._vector_depth(s)
+
+    # ----------------------------------------------------------- hint mode
+    def _hint_depth(self, s: JellyfishSnapshot) -> Depth:
+        m = s.memory
+        b = m[0]
+        hints = [b & 3, (b >> 2) & 3]
+        exit_hint, was_in, feed_known = (b >> 4) & 3, (b >> 6) & 1, b >> 7
+        has_headings = self.layout.h > 0
+        codes = m[1] if has_headings else 0
+        depth = s.depth.value
+        if has_headings:
+            code = round(s.heading / 90) % 4
+            codes = (codes & ~(3 << (2 * depth))) | (code << (2 * depth))
+            m[1] = codes
+
+        zone = _FEEDING if s.season in (Season.SPRING, Season.SUMMER) else _BREEDING
+        in_target = s.in_feeding_zone if zone == _FEEDING else s.in_breeding_zone
+        if in_target and not was_in and s.age_days >= 1:
+            hints[zone] = depth  # this current carried it in
+            if zone == _FEEDING:
+                feed_known = 1
+        just_left = was_in and not in_target
+        if just_left:
+            exit_hint = depth
+        m[0] = (
+            hints[0]
+            | hints[1] << 2
+            | exit_hint << 4
+            | int(in_target) << 6
+            | feed_known << 7
+        )
+
+        if has_headings:
+            sample = self._sampling(s)
+            if sample is not None:
+                return sample
+
+        def code_of(d: int) -> int:
+            return (codes >> (2 * d)) & 3
+
+        if s.in_predator_zone:
+            if has_headings:  # fastest current going the same way
+                for d in range(4):
+                    if code_of(d) == code_of(depth):
+                        return _DEPTHS[d]
+            return s.depth
+        if in_target and self.slow_hover and not has_headings:
+            return _SLOW_FIRST[0]  # without headings the slowest stays longest
+        if in_target:
+            for d in _SLOW_FIRST:
+                if d.value != exit_hint and (
+                    not has_headings or code_of(d.value) != code_of(exit_hint)
+                ):
+                    return d
+            return _SLOW_FIRST[0]
+        if just_left:
+            if has_headings:  # take a current pointing back in
+                back = (code_of(depth) + 2) % 4
+                for d in _SLOW_FIRST:
+                    if code_of(d.value) == back:
+                        return d
+            return self.rng.choice([d for d in _DEPTHS if d.value != depth])
+        known = feed_known if zone == _FEEDING else 1
+        if known and self.rng.random() >= self.hint_explore_chance:
+            return _DEPTHS[hints[zone]]
+        return self._wander(s, 1.0)
+
+    def _wander(self, s: JellyfishSnapshot, restless: float) -> Depth:
+        if (
+            self.rng.random()
+            >= self.explore_switch_chance[s.depth.value] * restless * self.explore_scale
+        ):
+            return s.depth
+        return self.rng.choices(_DEPTHS, weights=_SPEEDS)[0]
+
+    # --------------------------------------------------------- vector mode
+    def _vector_depth(self, s: JellyfishSnapshot) -> Depth:
+        layout = self.layout
+        m = s.memory
+        hb = layout.header_bytes
+        bits = int.from_bytes(m[:hb], "little")
+        r, v, h = layout.r, layout.v, layout.h
+        r_mask, v_mask = self._r_mask, self._v_mask
+        fine_bits, fine_mask = self._fine_bits, self._fine_mask
+        fine_per_km = self._fine_per_km
+        rnd = self.rng.random
+
+        res_x = bits & r_mask
+        res_y = (bits >> r) & r_mask
+        flags = (bits >> self._flag_at) & ((1 << layout.flags) - 1)
+        count = layout.vectors
+        vec = [(bits >> (self._vec_at + i * v)) & v_mask for i in range(2 * count)]
+        headings = (bits >> self._head_at) & ((1 << (4 * h)) - 1) if h else 0
+        gene = (bits >> self._gene_at) & ((1 << layout.gene) - 1)
+        gene2 = (bits >> self._gene2_at) & ((1 << layout.gene2) - 1)
+
+        age = s.age_days
+        founder = s.birth_year == 1 and s.birth_day_of_year == 1
+        newborn = age == 1 and not founder
+
+        # 1. Account for yesterday's drift (a newborn has not moved yet).
+        if age >= 2 or (age == 1 and founder):
+            vx, vy = s.velocity
+            fx, fy = vx * fine_per_km, vy * fine_per_km
+            ix, iy = floor(fx), floor(fy)
+            ix += (rnd() < fx - ix) + res_x
+            iy += (rnd() < fy - iy) + res_y
+            shift_x, shift_y = ix >> r, iy >> r
+            res_x, res_y = ix & r_mask, iy & r_mask
+            if shift_x or shift_y:
+                for i in range(0, 2 * count, 2):
+                    vec[i] = (vec[i] - shift_x) & v_mask
+                    vec[i + 1] = (vec[i + 1] - shift_y) & v_mask
+
+        def load(name: int) -> tuple[float, float]:
+            i = 2 * self._slot[name]
+            out = []
+            for value, res in ((vec[i], res_x), (vec[i + 1], res_y)):
+                fine = ((value << r) - res) & fine_mask
+                if fine >= 1 << (fine_bits - 1):
+                    fine -= 1 << fine_bits
+                out.append(fine / fine_per_km)
+            return out[0], out[1]
+
+        def store(name: int, vector) -> None:
+            i = 2 * self._slot[name]
+            for k, (km, res) in enumerate(((vector[0], res_x), (vector[1], res_y))):
+                steps = (km * fine_per_km + res) / (1 << r)
+                whole = floor(steps)
+                whole += rnd() < steps - whole
+                vec[i + k] = whole & v_mask
+
+        def refine(name: int, inside: bool) -> None:
+            vector = load(name)
+            distance = hypot(*vector)
+            if inside != (distance <= _RADIUS):
+                if distance < 1e-6:
+                    vector = (_RADIUS, 0.0)
+                else:
+                    scale = _RADIUS / distance
+                    vector = (vector[0] * scale, vector[1] * scale)
+                store(name, vector)
+
+        # 2. Headings, birthplace, genes.
+        if h:
+            shift = h * s.depth.value
+            code = round(s.heading / 360 * (1 << h)) % (1 << h)
+            headings = (headings & ~(((1 << h) - 1) << shift)) | (code << shift)
+        if newborn:
+            store(_BREEDING, (0.0, 0.0))
+            gene = self._mutate(gene, layout.gene)
+            gene2 = self._mutate(gene2, layout.gene2)
+
+        # 3. Zones.
+        feed_flag = self._known_flag[_FEEDING]
+        if not flags & feed_flag:
+            if s.in_feeding_zone:
+                flags |= feed_flag
+                store(_FEEDING, (0.0, 0.0))
+        else:
+            refine(_FEEDING, s.in_feeding_zone)
+
+        if layout.predator:
+            pred_flag = self._known_flag[_PREDATOR]
+            if not flags & pred_flag:
+                if s.in_predator_zone:
+                    flags |= pred_flag
+                    store(_PREDATOR, (0.0, 0.0))
+            else:
+                refine(_PREDATOR, s.in_predator_zone)
+            if layout.edge:
+                edge_flag = self._known_flag[_EDGE]
+                if s.in_predator_zone and not flags & edge_flag:
+                    flags |= edge_flag
+                    store(_EDGE, (0.0, 0.0))  # entry point of this pass
+                elif not s.in_predator_zone and flags & edge_flag:
+                    self._fix_from_chord(load(_EDGE), flags & pred_flag, load, store)
+                    flags = (flags & ~edge_flag) | pred_flag
+
+        # The grid is anchored on the feeding centre, so it needs no
+        # position of its own; it is used once the feeding zone is found.
+        anchor = load(_FEEDING) if layout.grid_x and flags & feed_flag else None
+        if anchor is not None:
+            cell = self._cell(-anchor[0], -anchor[1])
+            byte, bit = hb + (cell >> 3), 1 << (cell & 7)
+            if s.in_predator_zone:
+                m[byte] |= bit
+            else:
+                m[byte] &= ~bit & 0xFF
+
+        # 4. Write the header back (grid bytes come after it).
+        bits = res_x | (res_y << r) | (flags << self._flag_at)
+        for i, value in enumerate(vec):
+            bits |= value << (self._vec_at + i * v)
+        bits |= headings << self._head_at
+        bits |= gene << self._gene_at
+        bits |= gene2 << self._gene2_at
+        m[:hb] = bits.to_bytes(hb, "little")
+
+        # 5. Decide.
+        if h:
+            sample = self._sampling(s)
+            if sample is not None:
+                return sample
+        caution = self._factor(gene, layout.gene)
+        restless = self._factor(gene2, layout.gene2)
+        feeding_season = s.season in (Season.SPRING, Season.SUMMER)
+        known_target = not feeding_season or flags & feed_flag
+        if not self._planner:
+            return self._targets_decision(
+                s, load, feeding_season, known_target, headings, caution, restless
+            )
+
+        velocities = self._velocity_table(headings)
+        predator = None
+        if layout.predator and flags & self._known_flag[_PREDATOR]:
+            predator = load(_PREDATOR)
+        if not known_target:
+            return self._explore_planner(s, velocities, predator, anchor, restless)
+        target = load(_FEEDING if feeding_season else _BREEDING)
+        in_target = s.in_feeding_zone if feeding_season else s.in_breeding_zone
+        return self._plan(
+            s,
+            headings,
+            velocities,
+            target,
+            in_target,
+            predator,
+            anchor,
+            feeding_season,
+            caution,
+        )
+
+    def _fix_from_chord(self, entry, predator_known, load, store) -> None:
+        """Leaving the predator zone: the pass is a chord of a 200 km circle."""
+        ex, ey = entry  # entry point, relative to here (about the exit)
+        chord = hypot(ex, ey)
+        if chord < 20.0 or chord >= 2 * _RADIUS:
+            return
+        mx, my = ex / 2, ey / 2
+        d = sqrt(_RADIUS * _RADIUS - (chord / 2) ** 2)
+        px, py = -ey / chord * d, ex / chord * d
+        candidates = ((mx + px, my + py), (mx - px, my - py))
+        if predator_known:
+            old = load(_PREDATOR)
+            best = min(candidates, key=lambda c: hypot(c[0] - old[0], c[1] - old[1]))
+            store(_PREDATOR, ((best[0] + old[0]) / 2, (best[1] + old[1]) / 2))
+        else:
+            store(_PREDATOR, candidates[self.rng.random() < 0.5])
+
+    def _detour(self, aim, predator):
+        """If the straight route to `aim` crosses the predator zone, aim at a
+        waypoint beside the zone instead (on the side the route leans to)."""
+        ax, ay = aim
+        length2 = ax * ax + ay * ay
+        if length2 < 1e-9:
+            return aim
+        px, py = predator
+        t = max(0.0, min(1.0, (px * ax + py * ay) / length2))
+        cx, cy = t * ax - px, t * ay - py  # predator centre -> closest point
+        gap = hypot(cx, cy)
+        clear = _RADIUS + self.route_margin_km
+        if gap >= clear or hypot(ax - px, ay - py) < _RADIUS:
+            return aim  # route is clear, or the target itself is inside
+        if gap < 1e-6:  # dead centre: pass on the left of the route
+            length = sqrt(length2)
+            cx, cy, gap = -ay / length, ax / length, 1.0
+        return px + cx / gap * clear, py + cy / gap * clear
+
+    # --------------------------------------------------------------- grid
+    def _cell(self, x: float, y: float) -> int:
+        nx, ny = self.layout.grid_x, self.layout.grid_y
+        cx = int((x % _WORLD) * nx / _WORLD) % nx
+        cy = int((y % _WORLD) * ny / _WORLD) % ny
+        return cy * nx + cx
+
+    def _marked(self, m: bytearray, anchor, vx: float, vy: float) -> bool:
+        """Was a predator sensed in the cell this current leads to?"""
+        cell = self._cell(vx - anchor[0], vy - anchor[1])
+        return bool(m[self.layout.header_bytes + (cell >> 3)] >> (cell & 7) & 1)
+
+    # ------------------------------------------------- no planner (3-7 B)
+    def _targets_decision(
+        self, s, load, feeding_season, known_target, headings, caution, restless
+    ):
+        if not known_target:
+            if s.in_predator_zone:
+                return s.depth
+            return self._wander(s, restless)
+        target = load(_FEEDING if feeding_season else _BREEDING)
+        in_target = s.in_feeding_zone if feeding_season else s.in_breeding_zone
+        vx, vy = s.velocity
+        speed = hypot(vx, vy)
+        ahead = hypot(target[0] - vx, target[1] - vy)
+        if in_target:
+            keep = ahead <= self.hold_radius_km * caution or ahead < hypot(*target)
+        else:
+            keep = speed > 0 and hypot(*target) - ahead >= self.min_progress * speed
+        if keep:
+            return s.depth
+        if self.layout.h:  # the current that brings it closest
+            table = self._velocity_table(headings)
+            return min(
+                _DEPTHS,
+                key=lambda d: hypot(
+                    target[0] - table[d.value][0], target[1] - table[d.value][1]
+                ),
+            )
+        if in_target and self.slow_hover:
+            # the slowest current other than this one (deep <-> medium)
+            return next(d for d in _SLOW_FIRST if d != s.depth)
+        return _DEPTHS[(s.depth.value + 1) % 4]
+
+    # ---------------------------------------------------- planner (8+ B)
+    def _explore_planner(self, s, velocities, predator, anchor, restless) -> Depth:
+        m = s.memory
+        safe = list(_DEPTHS)
+        if predator is not None:
+            danger = _RADIUS + 10.0
+            safe = [
+                d
+                for d in safe
+                if hypot(
+                    predator[0] - velocities[d.value][0],
+                    predator[1] - velocities[d.value][1],
+                )
+                >= danger
+            ]
+        if anchor is not None:
+            safe = [
+                d for d in safe if not self._marked(m, anchor, *velocities[d.value])
+            ]
+        if s.in_predator_zone and predator is None:
+            vx, vy = s.velocity  # keep going the same way, fast, to get out
+            return max(
+                _DEPTHS,
+                key=lambda d: velocities[d.value][0] * vx + velocities[d.value][1] * vy,
+            )
+        if not safe:
+            return s.depth
+        if s.depth in safe and (
+            self.rng.random()
+            >= self.explore_switch_chance[s.depth.value] * restless * self.explore_scale
+        ):
+            return s.depth
+        return self.rng.choices(safe, weights=[d.speed for d in safe])[0]
+
+    def _plan(
+        self,
+        s,
+        headings,
+        velocities,
+        target,
+        in_target,
+        predator,
+        anchor,
+        feeding_season,
+        caution,
+    ) -> Depth:
+        zone = _FEEDING if feeding_season else _BREEDING
+        aim = target if predator is None else self._safe_aim(target, predator)
+        if self.route_check and predator is not None and not in_target:
+            aim = self._detour(aim, predator)
+        drift_x, drift_y = self._drift(headings)
+        riding = drift_x != 0.0 or drift_y != 0.0
+        if riding:
+            days_from_pass = s.day_of_year - self.pass_day[zone] + 1
+            aim = (aim[0] + drift_x * days_from_pass, aim[1] + drift_y * days_from_pass)
+
+        best_depth, best_cost = s.depth, float("inf")
+        for index, (vx, vy) in enumerate(velocities):
+            ax, ay = aim[0] - vx, aim[1] - vy
+            if riding:
+                cost = self._days_to_get_near(headings, ax, ay) + hypot(ax, ay) / 1000
+                scale = self.predator_penalty_days
+            elif in_target:
+                cost = hypot(ax, ay)
+                scale = self.predator_penalty_km
+            else:
+                cost = self._travel_days(headings, ax, ay, False)
+                scale = self.predator_penalty_days
+            scale *= caution
+            if predator is not None:
+                gap = hypot(predator[0] - vx, predator[1] - vy)
+                if gap < _RADIUS:
+                    cost += scale * (1.0 + (_RADIUS - gap) / _RADIUS)
+                elif gap < _RADIUS + 25.0:
+                    cost += scale * 0.5 * (_RADIUS + 25.0 - gap) / 25.0
+            if anchor is not None and self._marked(s.memory, anchor, vx, vy):
+                cost += scale * self.grid_penalty
+            if cost < best_cost:
+                best_depth, best_cost = _DEPTHS[index], cost
+        return best_depth
+
+
+# Tuned by offline evolution (evolve.py, Dec 2026): for each memory size,
+# the best of 14 x 16 genomes on 6 training seeds, kept only where it beat the
+# defaults on 30 unseen seeds and held up on 20 more (2-7 bytes; 8 bytes did
+# not hold up). Other sizes keep the defaults.
+EVOLVED = {
+    2: {
+        "predator_penalty_days": 8.0,
+        "predator_penalty_km": 89.165,
+        "predator_margin_km": 29.02,
+        "predator_extra_km": 0.0,
+        "grid_penalty": 1.5,
+        "ride_tolerance_km": 47.2445,
+        "pass_day_feed": 157.8918,
+        "pass_day_breed": 305.0,
+        "explore_scale": 1.026,
+        "hint_explore_chance": 0.0,
+        "gene_mutation_chance": 0.2531,
+        "hold_radius_km": 119.1403,
+        "min_progress": 0.3,
+        "breed_spare_days": 4,
+    },
+    3: {
+        "predator_penalty_days": 13.9006,
+        "predator_penalty_km": 300.0,
+        "predator_margin_km": 54.8891,
+        "predator_extra_km": 10.9393,
+        "grid_penalty": 0.3753,
+        "ride_tolerance_km": 50.0,
+        "pass_day_feed": 134.0602,
+        "pass_day_breed": 300.0022,
+        "explore_scale": 0.8107,
+        "hint_explore_chance": 0.0192,
+        "gene_mutation_chance": 0.25,
+        "hold_radius_km": 73.8039,
+        "min_progress": 0.508,
+        "breed_spare_days": 8,
+    },
+    4: {
+        "predator_penalty_days": 18.3988,
+        "predator_penalty_km": 232.8918,
+        "predator_margin_km": 0.0,
+        "predator_extra_km": 0.0,
+        "grid_penalty": 0.6686,
+        "ride_tolerance_km": 24.4827,
+        "pass_day_feed": 111.4282,
+        "pass_day_breed": 321.2993,
+        "explore_scale": 0.8588,
+        "hint_explore_chance": 0.0264,
+        "gene_mutation_chance": 0.034,
+        "hold_radius_km": 78.9204,
+        "min_progress": 0.8143,
+        "breed_spare_days": 11,
+    },
+    5: {
+        "predator_penalty_days": 11.2512,
+        "predator_penalty_km": 300.0,
+        "predator_margin_km": 60.1932,
+        "predator_extra_km": 0.5373,
+        "grid_penalty": 0.0,
+        "ride_tolerance_km": 50.0,
+        "pass_day_feed": 141.8886,
+        "pass_day_breed": 300.5681,
+        "explore_scale": 1.0,
+        "hint_explore_chance": 0.0938,
+        "gene_mutation_chance": 0.25,
+        "hold_radius_km": 50.7724,
+        "min_progress": 0.6707,
+        "breed_spare_days": 6,
+    },
+    6: {
+        "predator_penalty_days": 18.5768,
+        "predator_penalty_km": 187.9016,
+        "predator_margin_km": 51.6034,
+        "predator_extra_km": 4.027,
+        "grid_penalty": 2.3157,
+        "ride_tolerance_km": 16.4723,
+        "pass_day_feed": 121.4798,
+        "pass_day_breed": 310.9845,
+        "explore_scale": 2.9236,
+        "hint_explore_chance": 0.0,
+        "gene_mutation_chance": 0.4338,
+        "hold_radius_km": 28.0221,
+        "min_progress": 0.5602,
+        "breed_spare_days": 13,
+    },
+    7: {
+        "predator_penalty_days": 20.9322,
+        "predator_penalty_km": 890.2524,
+        "predator_margin_km": 42.1,
+        "predator_extra_km": 0.0541,
+        "grid_penalty": 2.2361,
+        "ride_tolerance_km": 35.58,
+        "pass_day_feed": 175.0,
+        "pass_day_breed": 294.0445,
+        "explore_scale": 1.0222,
+        "hint_explore_chance": 0.1158,
+        "gene_mutation_chance": 0.3161,
+        "hold_radius_km": 44.0049,
+        "min_progress": 0.3193,
+        "breed_spare_days": 3,
+    },
+}
+
+
+def apply_evolved(player, brain: AdaptiveBrain, memory_size: int) -> None:
+    """Use the evolved settings for this memory size, if there are any."""
+    for name, value in EVOLVED.get(memory_size, {}).items():
+        if name == "pass_day_feed":
+            brain.pass_day = (value, brain.pass_day[1])
+        elif name == "pass_day_breed":
+            brain.pass_day = (brain.pass_day[0], value)
+        elif name == "breed_spare_days":
+            player.BREED_SPARE_DAYS = int(value)
+        else:
+            setattr(brain, name, value)

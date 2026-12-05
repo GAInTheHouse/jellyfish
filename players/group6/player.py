@@ -8,6 +8,7 @@ from core.depth import Depth
 from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
+from players.group6.adaptive import AdaptiveBrain, apply_evolved
 from players.group6.compact import MIN_MEMORY as _COMPACT_MIN_MEMORY
 from players.group6.compact import CompactBrain
 from players.group6.targets import MIN_MEMORY as _TARGETS_MIN_MEMORY
@@ -82,12 +83,18 @@ class Player6(Player):
     #             the compact map (compact.py)
     #   "auto"    as "compact", but the original strategy from 85 bytes up
     #   "legacy"  the original strategy at every memory size
-    MODE = "compact"
+    #   "adaptive" (default) one layout that grows with every byte
+    #             (adaptive.py, see DESIGN.md)
+    MODE = "adaptive"
+    USE_EVOLVED = True  # evolved settings for 2-7 bytes (adaptive.py)
 
     def __init__(self, memory_size, lifetime_days, rng) -> None:
         super().__init__(memory_size, lifetime_days, rng)
         self.compact = CompactBrain(rng)
         self.targets = TargetsBrain(rng)
+        self.adaptive = AdaptiveBrain(rng, memory_size)
+        if self.USE_EVOLVED:
+            apply_evolved(self, self.adaptive, memory_size)
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
         target_zone = (
@@ -103,7 +110,9 @@ class Player6(Player):
         new_strategy = self.MODE == "compact" or (
             self.MODE == "auto" and size < _ZONE_MEMORY_SIZE
         )
-        if new_strategy and size >= _COMPACT_MIN_MEMORY:
+        if self.MODE == "adaptive":
+            depth = self.adaptive.choose_depth(snapshot)
+        elif new_strategy and size >= _COMPACT_MIN_MEMORY:
             depth = self.compact.choose_depth(snapshot)
         elif new_strategy and size >= _TARGETS_MIN_MEMORY:
             depth = self.targets.choose_depth(snapshot)
