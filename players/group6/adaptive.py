@@ -167,6 +167,9 @@ class AdaptiveBrain(CompactBrain):
     capacity_target = False  # fall/winter: head for breeding only with capacity
     g4_style = True  # 1 B: deep inside, surface in predator, fast-only search
     avoid_chance = 0.5  # g4_two == 3: how often to steer off that current
+    g4_capacity = True  # 1-2 B: target breeding only with capacity left
+    g4_breed_known = True  # 1-2 B: spend a bit on "breeding current known"
+    g4_max_bytes = 2  # use the 1-byte g4 rules up to this size
     g4_two = 2  # 2 B: 1 = fast search only, 2 = full 1-byte g4 rules
     deep_hold = False  # 3-7 B: always deep inside the target
     surface_escape = True  # 3-7 B: surface in the predator zone (target known)
@@ -241,6 +244,8 @@ class AdaptiveBrain(CompactBrain):
     def choose_depth(self, s: JellyfishSnapshot) -> Depth:
         if self.layout.hints:
             return self._hint_depth(s)
+        if self.g4_style and self.layout.memory <= self.g4_max_bytes:
+            return self._hint_g4(s)
         return self._vector_depth(s)
 
     # ----------------------------------------------------------- hint mode
@@ -264,28 +269,40 @@ class AdaptiveBrain(CompactBrain):
         b = m[0]
         hints = [b & 3, (b >> 2) & 3]
         timer, was_in, feed_known = (b >> 4) & 3, (b >> 6) & 1, b >> 7
+        # g4_breed_known: bit 4 = riding back, bit 5 = breeding current known
+        breed_known = (b >> 5) & 1 if self.g4_breed_known else 1
+        if self.g4_breed_known:
+            timer &= 1
         depth = s.depth.value
         zone = self._target_zone(s)
+        if self.g4_capacity and s.reproduction_capacity == 0:
+            zone = _FEEDING  # nothing to breed: feed (juveniles mature sooner)
         in_target = s.in_feeding_zone if zone == _FEEDING else s.in_breeding_zone
         if in_target and not was_in and s.age_days >= 1 and depth != Depth.DEEP:
             hints[zone] = depth  # this current carried it in
             if zone == _FEEDING:
                 feed_known = 1
+            else:
+                breed_known = 1
         if was_in and not in_target:
-            timer = 3
-        known = feed_known if zone == _FEEDING else 1
+            timer = 1 if self.g4_breed_known else 3
+        known = feed_known if zone == _FEEDING else breed_known
         if s.in_predator_zone:
             choice = Depth.SURFACE
         elif in_target:
             choice, timer = Depth.DEEP, 0
         elif timer and known:
-            choice, timer = _DEPTHS[hints[zone]], timer - 1
+            choice = _DEPTHS[hints[zone]]
+            if not self.g4_breed_known:
+                timer -= 1  # 1-bit timer: ride until back inside
         elif known and self.rng.random() >= self.hint_explore_chance:
             choice = _DEPTHS[hints[zone]]
         else:
             choice = self._fast_search(s)
         m[0] = hints[0] | hints[1] << 2 | timer << 4 | int(in_target) << 6
         m[0] |= feed_known << 7
+        if self.g4_breed_known:
+            m[0] |= breed_known << 5
         if self.g4_two == 3 and len(m) > 1:  # byte 2: the current that met the predator
             b1 = m[1]
             bad, bad_known, was_pred = b1 & 3, (b1 >> 2) & 1, (b1 >> 3) & 1

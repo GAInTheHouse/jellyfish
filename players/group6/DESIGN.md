@@ -77,7 +77,18 @@ Adopted:
   when outside the target. +0.52 (3 B), +0.78 (4), +0.43 (5), +0.36 (6),
   +0.56 (7); every 95% range above zero.
 
+- High-cap check (cap 20000, T1800/S205/J20, score log1p(final)): the cap-500
+  tests reward a fast start, the tournament rewards growth. At 1-2 B,
+  `g4_capacity` (breed only with capacity left, else feed so juveniles
+  mature) + `g4_breed_known` (a bit for "breeding current known", so young
+  jellyfish search instead of riding a default current; the 2-bit return
+  timer becomes a 1-bit "riding back" flag): +0.40 +- 0.39 on 100 fresh
+  seeds, extinctions 33 -> 22 of 100. Reference on 50 seeds at 1 B: group 5
+  alone mean 355 / median 26; ours mean 798 / median 38.
+
 Rejected / left off:
+- `capacity_target` at 3-4 B under the high cap: -0.71 (3 B), -0.60 (4 B);
+  with `deep_hold` worse. Kept to 1-2 B only.
 - `deep_hold` (3 B: always deep inside the target): -0.55.
 - `g4_two = 3` (2 B: byte 2 remembers the current that met the predator and
   steers off it): +0.56 on 60 seeds, +0.02 on 100 fresh seeds; noise.
