@@ -96,6 +96,17 @@ Rejected / left off:
   otherwise: still the main open gap at 4 B.
 - `slow_hover` re-tested under the high cap at 3-7 B: +0.02, -0.14, +0.12,
   0, 0. No effect; stays off.
+- Evolved 3-7 B settings off, high cap: -0.15 to -0.64. They stay on.
+- Route planner squeezed into 4-7 B (coarser vectors for 3-5 heading bits),
+  high cap: -3.87 (4 B), -1.08 / -3.79 (5), -1.38 (6), -0.03 (7, more
+  extinctions). Rejected.
+
+Same-seed standing (each group alone, 40 seeds, cap 20000, median final):
+1 B ours 20 / g4 23 / g5 28 / g8 38; 3 B 44 / 232 / 28 / 52;
+4 B 306 / 2478 / 582 / 52; 5 B 123 / 5486 / 1983 / 52;
+6 B 1135 / 9684 / 9892 / 16362; 7 B 538 / 8239 / 9662 / 19998.
+Open gap: 4-7 B growth (oceans with the predator on the route or where
+currents cannot hold a position).
 - `deep_hold` (3 B: always deep inside the target): -0.55.
 - `g4_two = 3` (2 B: byte 2 remembers the current that met the predator and
   steers off it): +0.56 on 60 seeds, +0.02 on 100 fresh seeds; noise.
