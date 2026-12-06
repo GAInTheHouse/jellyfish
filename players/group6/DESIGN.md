@@ -58,8 +58,24 @@ day, so they are never stored.
   timing, predator push-away), with the predator grid and gene added to the
   cost.
 
-## Status / to measure
+## Measured changes (paired seeds, T1800/S205/J20 + T3600/S3/J10, cap 500)
 
-Built 2026-12-03. Checked: every size 1-1024 fits its memory and `act` never crashes; Ruff and pytest pass. Not yet measured in simulations. Each byte should beat the byte below it
-and Lucy's compact mode at the same size; check with `ablate.py` on the same
-seeds before trusting any tier. Nothing is pushed.
+Adopted:
+- Predator vector from 8 B (8 B: +0.48, extinctions 14 -> 4 of 120; 9 B: +0.36).
+- Route detour around the predator zone, 10 B+ (+0.16 to +0.19).
+- `g4_style`, 1 B (ideas from groups 1/4): go deep inside the target, surface
+  in the predator zone, after drifting out replay the entry current for 3
+  days, search on fast currents only (switch 1 day in 12). +1.35 +- 0.49,
+  extinctions 80 -> 53 of 120.
+- `fast_explore`, 3-7 B with target unknown: same fast-only search, surface in
+  the predator zone. Positive at every size in two rounds (+0.09 to +0.18 on
+  100 seeds each); pooled about +0.13.
+
+Rejected / left off:
+- `slow_hover` (mixed, -0.27 to +0.28).
+- `capacity_target` (fall/winter: go to food when capacity is 0): +0.12 to
+  +0.24 at 1-3 B but -0.09 at 4 B and about 0 at 6+ B; not proven.
+
+## Status
+
+Built 2026-12-03, measured 2026-12-04/05. Ruff and pytest pass. Nothing is pushed.

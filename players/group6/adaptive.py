@@ -164,6 +164,9 @@ class AdaptiveBrain(CompactBrain):
     explore_scale = 1.0  # multiplies explore_switch_chance
     route_check = True  # travelling: detour round a predator zone on the route
     slow_hover = False  # inside the target, only ever switch to slow currents
+    capacity_target = False  # fall/winter: head for breeding only with capacity
+    g4_style = True  # 1 B: deep inside, surface in predator, fast-only search
+    fast_explore = True  # 3-7 B, target unknown: surface in predator, fast search
     route_margin_km = 40.0  # how far outside the predator zone the detour goes
 
     def __init__(self, rng, memory_size: int) -> None:
@@ -236,7 +239,53 @@ class AdaptiveBrain(CompactBrain):
         return self._vector_depth(s)
 
     # ----------------------------------------------------------- hint mode
+    def _target_zone(self, s: JellyfishSnapshot) -> int:
+        if s.season in (Season.SPRING, Season.SUMMER):
+            return _FEEDING
+        if self.capacity_target and s.reproduction_capacity == 0:
+            return _FEEDING  # nothing to breed: be at the food when summer opens
+        return _BREEDING
+
+    def _fast_search(self, s: JellyfishSnapshot) -> Depth:
+        """Search on fast currents only, switching now and then (never deep)."""
+        if s.depth == Depth.DEEP or self.rng.random() < 1 / 12:
+            return self.rng.choice(_DEPTHS[:3])
+        return s.depth
+
+    def _hint_g4(self, s: JellyfishSnapshot) -> Depth:
+        """1 byte, after groups 1/4/5: deep inside, surface out of the predator
+        zone, replay the entry current for a few days after drifting out."""
+        m = s.memory
+        b = m[0]
+        hints = [b & 3, (b >> 2) & 3]
+        timer, was_in, feed_known = (b >> 4) & 3, (b >> 6) & 1, b >> 7
+        depth = s.depth.value
+        zone = self._target_zone(s)
+        in_target = s.in_feeding_zone if zone == _FEEDING else s.in_breeding_zone
+        if in_target and not was_in and s.age_days >= 1 and depth != Depth.DEEP:
+            hints[zone] = depth  # this current carried it in
+            if zone == _FEEDING:
+                feed_known = 1
+        if was_in and not in_target:
+            timer = 3
+        known = feed_known if zone == _FEEDING else 1
+        if s.in_predator_zone:
+            choice = Depth.SURFACE
+        elif in_target:
+            choice, timer = Depth.DEEP, 0
+        elif timer and known:
+            choice, timer = _DEPTHS[hints[zone]], timer - 1
+        elif known and self.rng.random() >= self.hint_explore_chance:
+            choice = _DEPTHS[hints[zone]]
+        else:
+            choice = self._fast_search(s)
+        m[0] = hints[0] | hints[1] << 2 | timer << 4 | int(in_target) << 6
+        m[0] |= feed_known << 7
+        return choice
+
     def _hint_depth(self, s: JellyfishSnapshot) -> Depth:
+        if self.g4_style and not self.layout.h:
+            return self._hint_g4(s)
         m = s.memory
         b = m[0]
         hints = [b & 3, (b >> 2) & 3]
@@ -249,7 +298,7 @@ class AdaptiveBrain(CompactBrain):
             codes = (codes & ~(3 << (2 * depth))) | (code << (2 * depth))
             m[1] = codes
 
-        zone = _FEEDING if s.season in (Season.SPRING, Season.SUMMER) else _BREEDING
+        zone = self._target_zone(s)
         in_target = s.in_feeding_zone if zone == _FEEDING else s.in_breeding_zone
         if in_target and not was_in and s.age_days >= 1:
             hints[zone] = depth  # this current carried it in
@@ -440,7 +489,7 @@ class AdaptiveBrain(CompactBrain):
                 return sample
         caution = self._factor(gene, layout.gene)
         restless = self._factor(gene2, layout.gene2)
-        feeding_season = s.season in (Season.SPRING, Season.SUMMER)
+        feeding_season = self._target_zone(s) == _FEEDING
         known_target = not feeding_season or flags & feed_flag
         if not self._planner:
             return self._targets_decision(
@@ -520,6 +569,8 @@ class AdaptiveBrain(CompactBrain):
         self, s, load, feeding_season, known_target, headings, caution, restless
     ):
         if not known_target:
+            if self.fast_explore:
+                return Depth.SURFACE if s.in_predator_zone else self._fast_search(s)
             if s.in_predator_zone:
                 return s.depth
             return self._wander(s, restless)
