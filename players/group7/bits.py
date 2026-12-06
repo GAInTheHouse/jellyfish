@@ -60,6 +60,10 @@ LAYOUTS: tuple[Layout, ...] = (
     Layout(8, 4, 6, 0, 5),  # 7 bytes
     Layout(8, 3, 5, 0, 4),  # 6 bytes
     Layout(8, 3, 5, 0, 0),  # 5 bytes
+    # 4 bytes: a coarse map (16 km position steps, 45-degree headings, food
+    # centre to 125 km) still beats any map-free rule: on 12 oceans it
+    # averaged 178 / 2447 (3-year / long life) against 70 / 1232.
+    Layout(6, 3, 3, 0, 0),  # 4 bytes
 )
 
 

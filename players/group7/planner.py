@@ -261,21 +261,30 @@ def hold(
     u = unit(model.drift)
     n = (-u[1], u[0])
     speed = hypot(*model.drift)
+    t0, t1 = -TRACK_HALF, TRACK_HALF
     rel = delta(target, pos)
     along = rel[0] * u[0] + rel[1] * u[1]
     across = rel[0] * n[0] + rel[1] * n[1]
     # Where we want to be when the window opens, then today (further upstream).
-    at_open = max(-TRACK_HALF, TRACK_HALF - speed * need)
+    at_open = max(t0, t1 - speed * need)
     start = at_open - speed * min(lead, MAX_LEAD)
-    lowest = min(start, -TRACK_HALF) - NEAR
-    on_track = abs(across) <= TRACK_WIDTH and lowest <= along <= TRACK_HALF
+    lowest = min(start, t0) - NEAR
+    on_track = abs(across) <= TRACK_WIDTH and lowest <= along <= t1
     if on_track and along > start + LATE_SLACK:
         # Behind schedule. Loop back only if staying would carry us off the
         # end of the track too early, and the loop fits before the window.
-        too_late = along + speed * (lead + need) > TRACK_HALF
+        too_late = along + speed * (lead + need) > t1
         loop = loop_days(model, round((along - start) / 10.0))
         if too_late and lead > loop + 5:
-            return travel(pos, shift(target, u, start), model, day, pred, hurry, margin)
+            return travel(
+                pos,
+                shift(target, u, start),
+                model,
+                day,
+                pred,
+                hurry,
+                margin,
+            )
     if on_track:
         a, b, f = model.mix
         if f >= 0.999:
