@@ -94,6 +94,8 @@ Rejected / left off:
   -0.81 / -0.13 (7). Precision of the food/breeding vectors matters more.
   In 4 B oceans with the predator on the route, mean final is 34 vs 6695
   otherwise: still the main open gap at 4 B.
+- `slow_hover` re-tested under the high cap at 3-7 B: +0.02, -0.14, +0.12,
+  0, 0. No effect; stays off.
 - `deep_hold` (3 B: always deep inside the target): -0.55.
 - `g4_two = 3` (2 B: byte 2 remembers the current that met the predator and
   steers off it): +0.56 on 60 seeds, +0.02 on 100 fresh seeds; noise.
