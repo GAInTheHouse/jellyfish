@@ -166,6 +166,7 @@ class AdaptiveBrain(CompactBrain):
     slow_hover = False  # inside the target, only ever switch to slow currents
     capacity_target = False  # fall/winter: head for breeding only with capacity
     g4_style = True  # 1 B: deep inside, surface in predator, fast-only search
+    avoid_chance = 0.5  # g4_two == 3: how often to steer off that current
     g4_two = 2  # 2 B: 1 = fast search only, 2 = full 1-byte g4 rules
     deep_hold = False  # 3-7 B: always deep inside the target
     surface_escape = True  # 3-7 B: surface in the predator zone (target known)
@@ -285,10 +286,24 @@ class AdaptiveBrain(CompactBrain):
             choice = self._fast_search(s)
         m[0] = hints[0] | hints[1] << 2 | timer << 4 | int(in_target) << 6
         m[0] |= feed_known << 7
+        if self.g4_two == 3 and len(m) > 1:  # byte 2: the current that met the predator
+            b1 = m[1]
+            bad, bad_known, was_pred = b1 & 3, (b1 >> 2) & 1, (b1 >> 3) & 1
+            if s.in_predator_zone and not was_pred and not in_target:
+                bad, bad_known = depth, 1
+            m[1] = bad | bad_known << 2 | int(s.in_predator_zone) << 3
+            travelling = not in_target and not s.in_predator_zone
+            if (
+                bad_known
+                and travelling
+                and choice.value == bad
+                and self.rng.random() < self.avoid_chance
+            ):
+                choice = self.rng.choice([d for d in _DEPTHS[:3] if d.value != bad])
         return choice
 
     def _hint_depth(self, s: JellyfishSnapshot) -> Depth:
-        if self.g4_style and (not self.layout.h or self.g4_two == 2):
+        if self.g4_style and (not self.layout.h or self.g4_two >= 2):
             return self._hint_g4(s)
         m = s.memory
         b = m[0]

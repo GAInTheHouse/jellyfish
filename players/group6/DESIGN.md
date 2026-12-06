@@ -79,6 +79,10 @@ Adopted:
 
 Rejected / left off:
 - `deep_hold` (3 B: always deep inside the target): -0.55.
+- `g4_two = 3` (2 B: byte 2 remembers the current that met the predator and
+  steers off it): +0.56 on 60 seeds, +0.02 on 100 fresh seeds; noise.
+- `planner_escape` (8+ B: leave the predator zone fastest): +0.15 (8 B),
+  +0.06 (16), -0.01 (64); not proven.
 - `slow_hover` (mixed, -0.27 to +0.28).
 - `capacity_target` (fall/winter: go to food when capacity is 0): +0.12 to
   +0.24 at 1-3 B but -0.09 at 4 B and about 0 at 6+ B; not proven.
