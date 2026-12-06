@@ -166,6 +166,10 @@ class AdaptiveBrain(CompactBrain):
     slow_hover = False  # inside the target, only ever switch to slow currents
     capacity_target = False  # fall/winter: head for breeding only with capacity
     g4_style = True  # 1 B: deep inside, surface in predator, fast-only search
+    g4_two = 2  # 2 B: 1 = fast search only, 2 = full 1-byte g4 rules
+    deep_hold = False  # 3-7 B: always deep inside the target
+    surface_escape = True  # 3-7 B: surface in the predator zone (target known)
+    planner_escape = False  # 8+ B: in the predator zone, leave it fastest
     fast_explore = True  # 3-7 B, target unknown: surface in predator, fast search
     route_margin_km = 40.0  # how far outside the predator zone the detour goes
 
@@ -284,7 +288,7 @@ class AdaptiveBrain(CompactBrain):
         return choice
 
     def _hint_depth(self, s: JellyfishSnapshot) -> Depth:
-        if self.g4_style and not self.layout.h:
+        if self.g4_style and (not self.layout.h or self.g4_two == 2):
             return self._hint_g4(s)
         m = s.memory
         b = m[0]
@@ -348,6 +352,8 @@ class AdaptiveBrain(CompactBrain):
         known = feed_known if zone == _FEEDING else 1
         if known and self.rng.random() >= self.hint_explore_chance:
             return _DEPTHS[hints[zone]]
+        if self.g4_two == 1:
+            return self._fast_search(s)
         return self._wander(s, 1.0)
 
     def _wander(self, s: JellyfishSnapshot, restless: float) -> Depth:
@@ -576,6 +582,10 @@ class AdaptiveBrain(CompactBrain):
             return self._wander(s, restless)
         target = load(_FEEDING if feeding_season else _BREEDING)
         in_target = s.in_feeding_zone if feeding_season else s.in_breeding_zone
+        if self.surface_escape and s.in_predator_zone and not in_target:
+            return Depth.SURFACE
+        if self.deep_hold and in_target:
+            return Depth.DEEP
         vx, vy = s.velocity
         speed = hypot(vx, vy)
         ahead = hypot(target[0] - vx, target[1] - vy)
@@ -645,6 +655,16 @@ class AdaptiveBrain(CompactBrain):
         caution,
     ) -> Depth:
         zone = _FEEDING if feeding_season else _BREEDING
+        if self.planner_escape and s.in_predator_zone and not in_target:
+            if predator is None:
+                return Depth.SURFACE
+            return max(
+                _DEPTHS,
+                key=lambda d: hypot(
+                    predator[0] - velocities[d.value][0],
+                    predator[1] - velocities[d.value][1],
+                ),
+            )
         aim = target if predator is None else self._safe_aim(target, predator)
         if self.route_check and predator is not None and not in_target:
             aim = self._detour(aim, predator)

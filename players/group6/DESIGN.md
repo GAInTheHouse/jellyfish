@@ -71,7 +71,14 @@ Adopted:
   the predator zone. Positive at every size in two rounds (+0.09 to +0.18 on
   100 seeds each); pooled about +0.13.
 
+- `g4_two`, 2 B: the 1 B g4 rules also at 2 B: +1.29 +- 0.43, extinctions
+  137 -> 93 of 200 (fast search alone with headings: -0.08).
+- `surface_escape`, 3-7 B with target known: surface in the predator zone
+  when outside the target. +0.52 (3 B), +0.78 (4), +0.43 (5), +0.36 (6),
+  +0.56 (7); every 95% range above zero.
+
 Rejected / left off:
+- `deep_hold` (3 B: always deep inside the target): -0.55.
 - `slow_hover` (mixed, -0.27 to +0.28).
 - `capacity_target` (fall/winter: go to food when capacity is 0): +0.12 to
   +0.24 at 1-3 B but -0.09 at 4 B and about 0 at 6+ B; not proven.
