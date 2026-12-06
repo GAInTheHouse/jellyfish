@@ -89,6 +89,11 @@ Adopted:
 Rejected / left off:
 - `capacity_target` at 3-4 B under the high cap: -0.71 (3 B), -0.60 (4 B);
   with `deep_hold` worse. Kept to 1-2 B only.
+- Predator vector at 4-7 B (coarser vectors to make room, plus a detour in
+  targets mode), high cap: -1.47 / -3.10 (4 B), -0.17 (5), -0.39 / -1.14 (6),
+  -0.81 / -0.13 (7). Precision of the food/breeding vectors matters more.
+  In 4 B oceans with the predator on the route, mean final is 34 vs 6695
+  otherwise: still the main open gap at 4 B.
 - `deep_hold` (3 B: always deep inside the target): -0.55.
 - `g4_two = 3` (2 B: byte 2 remembers the current that met the predator and
   steers off it): +0.56 on 60 seeds, +0.02 on 100 fresh seeds; noise.
