@@ -180,27 +180,55 @@ def _pairs(vels: list[Point]):
     return out
 
 
-def _solve(gx: float, gy: float, pair) -> Route | None:
+# A route may end up to AIM_SLACK_KM from the goal point (the goal is a zone of
+# radius 200 km, not a point) when that saves at least SLACK_MIN_SAVING days.
+# Without it, in an ocean whose currents all point one way, a goal just outside
+# the cone the currents span costs one more lap around the torus, and the small
+# daily errors of stored headings keep pushing the goal just outside the cone:
+# on seed 2 the planner chased laps for a whole year and never fed.
+AIM_SLACK_KM = 100.0
+SLACK_MIN_SAVING = 10.0
+
+
+def _solve(gx: float, gy: float, pair, slack: bool = False) -> Route | None:
     di, vi, dj, vj, det = pair
     a = (gx * vj[1] - gy * vj[0]) / det
     b = (vi[0] * gy - vi[1] * gx) / det
     if a < -1e-9 or b < -1e-9:
-        return None
+        if not slack or (a < -1e-9 and b < -1e-9):
+            return None
+        # Just outside the cone: ride the one current whose ray passes
+        # closest, if it passes within the slack.
+        d, v = (dj, vj) if a < 0 else (di, vi)
+        t = (gx * v[0] + gy * v[1]) / (v[0] ** 2 + v[1] ** 2)
+        if t <= 0 or hypot(gx - t * v[0], gy - t * v[1]) > AIM_SLACK_KM:
+            return None
+        legs = ((di, 0.0), (dj, t)) if d == dj else ((di, t), (dj, 0.0))
+        return Route(t, legs, "mix")
     return Route(
         max(a, 0.0) + max(b, 0.0), ((di, max(a, 0.0)), (dj, max(b, 0.0))), "mix"
     )
 
 
 def _fastest(goal: Point, pairs) -> Route | None:
+    exact = _nearest(goal, pairs, False, float("inf"))
+    limit = exact.days - SLACK_MIN_SAVING if exact else float("inf")
+    return _nearest(goal, pairs, True, limit) or exact
+
+
+def _nearest(goal: Point, pairs, slack: bool, limit: float) -> Route | None:
+    """Fastest route under `limit` days (with or without aim slack)."""
     best: Route | None = None
     for shift, ox, oy in _IMAGES:
         # |goal| <= half diagonal, so this image is at least this many days away.
-        if best is not None and (shift - _HALF_DIAGONAL) / _MAX_SPEED >= best.days:
+        bound = best.days if best is not None else limit
+        if (shift - _HALF_DIAGONAL) / _MAX_SPEED >= bound:
             break
         for pair in pairs:
-            route = _solve(goal[0] + ox, goal[1] + oy, pair)
-            if route is not None and (best is None or route.days < best.days):
+            route = _solve(goal[0] + ox, goal[1] + oy, pair, slack)
+            if route is not None and route.days < min(limit, bound):
                 best = route
+                bound = route.days
     return best
 
 
@@ -281,6 +309,51 @@ def hold(goal: Point, vels: list[Point]) -> Depth:
         if dist < best_dist:
             best_depth, best_dist = d, dist
     return best_depth
+
+
+# Hold this far from the predator centre (its 200 km radius plus about one
+# surface day of drift), moving the hold point at most this far from the
+# stored zone point (zones have a 200 km radius, and the estimate is rough).
+SAFE_HOLD_KM = ZONE_RADIUS + 40.0
+MAX_HOLD_SHIFT_KM = 130.0
+
+
+def safe_target(goal: Point, predator: Point | None) -> Point:
+    """`goal`, pushed straight away from the predator if it is too close.
+
+    One step instead of `Player10._relocate`'s 40 km hops, each of which
+    first costs a day inside the predator zone.
+    """
+    if predator is None:
+        return goal
+    dx, dy = _wrap(goal[0] - predator[0]), _wrap(goal[1] - predator[1])
+    dist = hypot(dx, dy)
+    shift = min(SAFE_HOLD_KM - dist, MAX_HOLD_SHIFT_KM)
+    if shift <= 0 or dist < 1e-9:
+        return goal
+    return goal[0] + shift * dx / dist, goal[1] + shift * dy / dist
+
+
+def escape(vels: list[Point], predator: Point) -> Depth:
+    """Depth that leaves the predator zone (plus berth) in the fewest days.
+
+    Every day inside costs the same risk, so this may cut straight across
+    on a fast current rather than back out slowly.
+    """
+    cx, cy = predator
+    r2 = _PREDATOR_BERTH_KM**2
+
+    def days_out(d: Depth) -> float:
+        vx, vy = vels[d]
+        vv = vx * vx + vy * vy
+        if vv < 1e-9:
+            return float("inf")
+        # Smallest t > 0 with |c - t v| = r.
+        cv = cx * vx + cy * vy
+        disc = cv * cv - vv * (cx * cx + cy * cy - r2)
+        return (cv + sqrt(max(disc, 0.0))) / vv
+
+    return min(DEPTHS, key=days_out)
 
 
 def steer(

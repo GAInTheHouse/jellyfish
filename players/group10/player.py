@@ -56,7 +56,6 @@ class Player10(Player):
         # Depends only on the memory size, never on a particular jellyfish.
         self.layout = dead_reckoning.layout_for(memory_size)
         self._tiny_ok = memory_size >= 4
-    
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
         if self.layout is None:
@@ -90,16 +89,21 @@ class Player10(Player):
 
         zone, inside = self._goal(s)
         vector = chart.vector_to(zone, self.layout)
-        if vector is None:
-            return Action(self._search(s, vels))
         predator = chart.vector_to(dead_reckoning.PREDATOR, self.layout)
+        if vector is None:
+            return Action(self._search(s, vels, predator))
         if inside:
             if s.in_predator_zone and self.RELOCATE_KM > 0:
                 vector = self._relocate(chart, zone, predator)
-            return Action(navigation.hold(vector, vels))
+            # Hold on the side of the zone away from the predator.
+            return Action(
+                navigation.hold(navigation.safe_target(vector, predator), vels)
+            )
         day_phase = navigation.phase((s.year - 1) * 360 + s.day_of_year)
         depth = navigation.steer(vector, vels, predator, day_phase, s.depth)
-        return Action(depth if depth is not None else self._search(s, vels))
+        if depth is None:
+            depth = self._search(s, vels, predator)
+        return Action(depth)
 
     def _velocities(self, s: JellyfishSnapshot, chart) -> list[tuple[float, float]]:
         """Velocity of every current; today's is exact, the rest from memory."""
@@ -137,9 +141,16 @@ class Player10(Player):
             return dead_reckoning.BREEDING, s.in_breeding_zone
         return dead_reckoning.FEEDING, s.in_feeding_zone
 
-    def _search(self, s: JellyfishSnapshot, vels) -> Depth:
+    def _search(self, s: JellyfishSnapshot, vels, predator=None) -> Depth:
+        """Sweep for the goal zone; inside the predator zone, get out first.
+
+        Only the escape knows where the predator is. Bending the sweep around
+        it as well left gaps in the search: over seeds 1-24, four oceans took
+        a year longer to grow 10x, and on seed 23 the originals kept skirting
+        the predator zone until all ten were eaten.
+        """
         if s.in_predator_zone:
-            return self.ESCAPE
+            return navigation.escape(vels, predator) if predator else self.ESCAPE
         day_index = (s.year - 1) * 360 + s.day_of_year
         return navigation.sweep(day_index, vels)
 
@@ -206,7 +217,7 @@ class Player10(Player):
             depth = forced
         elif s.in_predator_zone:
             depth = Depth.SURFACE
-            mode, count = SEARCH, 0 
+            mode, count = SEARCH, 0
         elif inside:
             if mode != INSIDE:  # just entered: keep riding the entry current
                 speed = max(hypot(*s.velocity), 5.0)
