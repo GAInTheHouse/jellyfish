@@ -27,6 +27,7 @@ from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
 from players.group7 import grid
+from players.group7 import planner as _planner
 from players.group7.bits import Layout
 from players.group7.geometry import RADIUS, Point, delta, dist, shift
 from players.group7.memory import State, Zone, load, quantize, store
@@ -38,18 +39,29 @@ from players.group7.planner import (
     current_model,
     hold,
     hold_target,
-    search_points,
-    search_waypoint,
     travel,
 )
+from players.group7.timing import birth_start
+from players.group7.tiny import Tiny, seasonal
 
-REACHED = 30.0  # km: close enough to a search waypoint
 TOLERANCE_STEPS = 2  # position quantization steps of slack in refine_centers
 FIRST_GUESS = 0.5 * RADIUS  # km: a zone's centre is guessed this far past its edge
 
 # Actions are immutable, so one per depth is built once and reused.
 ACTIONS = tuple(Action(depth) for depth in Depth)
 ZONES = tuple(Zone)
+
+
+CONE = 25.0  # degrees: currents all within this cone -> seasonal fallback
+RAND_SWITCH = 12.0  # search: mean days riding one current before switching
+# Inherited risk gene (only where a byte is spare): how many travel days one
+# day in the predator zone is worth. Founders draw one at random, the young
+# inherit it and sometimes mutate, so lineages whose risk level suits the
+# ocean spread.
+GENES = True
+GENE_MUTATION = 0.1  # chance a newborn redraws its gene
+RISK_WEIGHTS = (10.0, 30.0, 60.0, 120.0)
+GENE_SET = 0x80
 
 
 WAIT_TO_SPAWN = tuple(Action(depth, reproduce=False) for depth in Depth)
@@ -96,6 +108,17 @@ def spawn_offset(model, food: Point, predator: Point | None) -> Point:
         return shortfall, days + 0.02 * hypot(*offset)
 
     return min(SPAWN_OFFSETS, key=score)
+
+
+@lru_cache(maxsize=256)
+def collinear(headings: tuple[int, ...], bits: int) -> bool:
+    """All four currents within a CONE-degree cone: there is no second
+    dimension to steer in, so maps and routes are of no use."""
+    circle = 1 << bits
+    ordered = sorted(headings)
+    gaps = [b - a for a, b in pairwise(ordered)]
+    gaps.append(circle + ordered[0] - ordered[-1])
+    return max(gaps) * 360 >= (360 - CONE) * circle
 
 
 @lru_cache(maxsize=256)
@@ -146,32 +169,80 @@ def escape(pos: Point, pred: Point, model) -> int:
     return best  # no exit found (estimate off): surface, the fastest way through
 
 
+def search_pair(vels) -> tuple[int, int]:
+    """SURFACE and the fastest current that crosses it at a decent angle
+    (|sin| >= 0.5); SHALLOW if none does."""
+    v0 = vels[0]
+    for k in (1, 2, 3):
+        vk = vels[k]
+        cross = v0[0] * vk[1] - v0[1] * vk[0]
+        if abs(cross) >= 0.5 * hypot(*v0) * hypot(*vk):
+            return (0, k)
+    return (0, 1)
+
+
 class Player7(Player):
     def __init__(self, memory_size, lifetime_days, rng):
         super().__init__(memory_size, lifetime_days, rng)
         plan = grid.memory_plan(memory_size)
+        if GENES and memory_size >= 16:
+            # Keep the last byte for the gene: it beat the richer layout at
+            # 64 B (20 oceans, mean 1399 -> 1446) and is free elsewhere.
+            plan = grid.memory_plan(memory_size - 1)
         self.layout: Layout | None = plan[0]
         self.grid: grid.GridConfig | None = plan[1]
-        # The search index lives in the feeding-centre slot until food is found.
-        self.cols = 8 if self.layout and self.layout.feed_bits >= 5 else 5
         self.mapped = tuple(ZONES[z] for z in self.grid.zones) if self.grid else ()
         self.margin = MAPPED_ROUTE_MARGIN if Zone.PRED in self.mapped else ROUTE_MARGIN
+        self.tiny = Tiny(memory_size, rng) if self.layout is None else None
+        used = 0
+        if self.layout:
+            used = self.layout.total_bytes
+            if self.grid:
+                used = max(used, self.grid.offset) + self.grid.nbytes * len(
+                    self.grid.zones
+                )
+        self.gene_at = (
+            memory_size - 1 if GENES and self.layout and memory_size > used else None
+        )
         if self.layout:
             # Slack for our own position error when checking in/out readings.
             self.tol = TOLERANCE_STEPS * 1000.0 / (1 << self.layout.pos_bits) + 5.0
 
     # ================================================================ turn
     def act(self, snapshot: JellyfishSnapshot) -> Action:
+        action = self.act_inner(snapshot)
+        s = snapshot
+        if (
+            action.reproduce
+            and s.season == Season.WINTER
+            and s.reproduction_capacity > 0
+            and s.day_of_year
+            < birth_start(
+                s.day_of_year, s.age_days, self.lifetime_days, s.reproduction_capacity
+            )
+        ):
+            # Too early: babies born now would die before their own winter's
+            # births are done. Stay put and give birth later.
+            return WAIT_TO_SPAWN[action.depth]
+        return action
+
+    def act_inner(self, snapshot: JellyfishSnapshot) -> Action:
         s = snapshot
         if self.layout is None:
-            return self.reactive(s)
+            return self.tiny.act(s)
 
+        self.depth_now = int(s.depth)
         st = load(s.memory, self.layout)
         founder = s.birth_year == 1 and s.birth_day_of_year == 1
         age = s.age_days
 
+        if self.gene_at is not None:
+            _planner.PRED_WEIGHT = RISK_WEIGHTS[self.risk_gene(s, founder, age)]
+
         if founder and age == 0:
-            st.feed_b = self.rng.randrange(4)  # search variant
+            # Unused by the random search, but it keeps the random stream (and
+            # so the benchmark results) unchanged.
+            st.feed_b = self.rng.randrange(4)
 
         # Dead reckoning: we drifted yesterday with the current we feel now.
         # Founders on day 1 and newborns on their first turn have not moved.
@@ -195,6 +266,21 @@ class Player7(Player):
             action = self.decide(st, s)
         store(st, s.memory, self.rng)
         return action
+
+    def risk_gene(self, s: JellyfishSnapshot, founder: bool, age: int) -> int:
+        """Read (and at birth set or mutate) the inherited risk gene."""
+        mem, i = s.memory, self.gene_at
+        if (
+            founder
+            and age == 0
+            or age == 1
+            and not founder
+            and self.rng.random() < GENE_MUTATION
+        ):
+            mem[i] = GENE_SET | self.rng.randrange(len(RISK_WEIGHTS))
+        if not mem[i] & GENE_SET:
+            return 1  # unset: the default weight
+        return mem[i] & 3
 
     @staticmethod
     def goal(s: JellyfishSnapshot) -> Zone:
@@ -266,6 +352,8 @@ class Player7(Player):
     # ============================================================ decisions
     def decide(self, st: State, s: JellyfishSnapshot) -> Action:
         headings = tuple(st.headings)
+        if CONE and collinear(headings, self.layout.heading_bits):
+            return seasonal(s)
         model = current_model(headings, self.layout.heading_bits)
         day = (s.year - 1) * 360 + s.day_of_year - 1
         pos = st.pos
@@ -301,7 +389,10 @@ class Player7(Player):
         # per offspring (plus slack) in winter.
         doy = s.day_of_year
         if zone == Zone.BREED:
-            lead = 271 - doy if s.season == Season.FALL else 0
+            start = birth_start(
+                doy, s.age_days, self.lifetime_days, s.reproduction_capacity
+            )
+            lead = max(0, start - doy)
             need = s.reproduction_capacity + 5
         elif s.season == Season.SUMMER:
             lead, need = 0, 181 - doy
@@ -348,17 +439,30 @@ class Player7(Player):
         return ACTIONS[depth]
 
     def explore(self, st: State, model, day: int, pred, hurry: bool) -> int:
-        """Search for the feeding zone by sweeping a lattice of waypoints.
-        (Chasing the nearest unexplored grid cell zig-zags and was worse.)"""
-        total = search_points(self.cols)
-        for _ in range(total):
-            target = search_waypoint(st.feed_a, st.feed_b, self.cols)
-            near = dist(st.pos, target) < REACHED
-            risky = pred is not None and dist(pred, target) < RADIUS + PRED_MARGIN
-            if not (near or risky):
-                break
-            st.feed_a = (st.feed_a + 1) % total
-        return travel(st.pos, target, model, day, pred, hurry, self.margin)
+        """Search for the feeding zone. Random long rides on two fast
+        currents beat sweeping a fixed lattice of waypoints (year-1 young
+        over 60 oceans: 32 vs 25) and fan the founders out."""
+        return self.rand_search(model, pred, st.pos)
+
+    def rand_search(self, model, pred, pos) -> int:
+        """Ride one of two fast currents, switching now and then (about
+        every RAND_SWITCH days): long straight runs cover new water fast,
+        and the randomness fans founders out. The two must not be parallel,
+        or we would only ever search one line of the ocean."""
+        pair = search_pair(model.vels)
+        depth = (
+            self.depth_now if self.depth_now in pair else pair[self.rng.randrange(2)]
+        )
+        if self.rng.random() < 1.0 / RAND_SWITCH:
+            depth = pair[depth == pair[0]]
+        if pred is not None:
+            r = RADIUS + self.margin
+            other = pair[depth == pair[0]]
+            if dist(shift(pos, model.vels[depth]), pred) <= r and (
+                dist(shift(pos, model.vels[other]), pred) > r
+            ):
+                depth = other
+        return depth
 
     # ================================================= too little memory
     @staticmethod

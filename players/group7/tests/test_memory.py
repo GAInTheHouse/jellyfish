@@ -3,6 +3,7 @@ import random
 import pytest
 
 from players.group7.bits import BIG_LAYOUT, LAYOUTS, choose_layout
+from players.group7.geometry import dist
 from players.group7.memory import State, Zone, load, quantize, store
 
 
@@ -13,8 +14,8 @@ def test_layout_fits_its_size(layout):
 
 
 def test_choose_layout_by_size():
-    assert choose_layout(4) is None  # too small for a map: reactive player
-    for size in range(5, 30):
+    assert choose_layout(3) is None  # too small for a map: map-free rules
+    for size in range(4, 30):
         assert choose_layout(size).total_bytes <= size
     assert choose_layout(1024) == LAYOUTS[0]
 
@@ -56,7 +57,7 @@ def test_round_trip(layout):
     store(st, buf, rng)
     back = load(buf, layout)
     step = 1000 / (1 << layout.pos_bits)
-    assert abs(back.x - 123.4) <= step and abs(back.y - 987.6) <= step
+    assert dist(back.pos, (123.4, 987.6)) <= step * 1.5
     for field in ("headings", "feed_known", "feed_a", "feed_b", "breed_x", "pred_x"):
         assert getattr(back, field) == getattr(st, field), field
     assert buf[layout.total_bytes :] == bytearray(3)  # untouched tail

@@ -16,10 +16,10 @@ The grids sit in memory right after the compact fields of the layout.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache, lru_cache
 from math import atan2, cos, hypot, pi, sin, sqrt
 
-from players.group7.bits import BIG_LAYOUT, Layout, choose_layout
+from players.group7.bits import BIG_LAYOUT, LAYOUTS, Layout, choose_layout
 from players.group7.geometry import RADIUS, SIZE, Point
 
 RESOLVED = 4  # this few candidates left: the map is as good as it gets
@@ -47,8 +47,21 @@ class GridConfig:
         return start, start + self.nbytes
 
 
-PRED_GRID = 20  # cells per side of the predator-only map
+MIN_GRID = 20  # cells per side: coarser maps are not worth their memory
+MAX_GRID = 40  # cells per side, finest map
+MAX_PRED_GRID = 28  # finest predator-only map
 MIN_BASE_FOR_PRED_GRID = 12  # bytes of compact fields worth keeping beside it
+
+
+def _grid_side(free_bytes: int, maps: int, cap: int) -> int:
+    """Largest side (a multiple of 4, so a map is whole bytes) of `maps`
+    square bit maps that fit in free_bytes, at most cap."""
+    side = 0
+    s = 4
+    while s <= cap and maps * s * s // 8 <= free_bytes:
+        side = s
+        s += 4
+    return side
 
 
 def memory_plan(memory_size: int) -> tuple[Layout | None, GridConfig | None]:
@@ -57,15 +70,20 @@ def memory_plan(memory_size: int) -> tuple[Layout | None, GridConfig | None]:
     With room for all three maps we keep an explicit breeding centre (the
     frame never moves). Otherwise the breeding centre is the frame's origin,
     and a predator-only map is shifted along whenever the frame moves.
+    Map resolution grows with memory: 1024 B -> 40 cells a side for all
+    three maps, 512 B -> 36, 256 B -> 24, 128 B -> a 28-cell predator map,
+    64 B -> a 20-cell predator map.
     """
-    for size in (40, 20):
-        need = 3 * size * size // 8
-        if memory_size >= BIG_LAYOUT.total_bytes + need:
-            return BIG_LAYOUT, GridConfig(size, (0, 1, 2), BIG_LAYOUT.total_bytes)
-    pred_bytes = PRED_GRID * PRED_GRID // 8
-    base = choose_layout(memory_size - pred_bytes)
-    if base is not None and base.total_bytes >= MIN_BASE_FOR_PRED_GRID:
-        return base, GridConfig(PRED_GRID, (2,), base.total_bytes)
+    base = BIG_LAYOUT.total_bytes
+    side = _grid_side(memory_size - base, 3, MAX_GRID)
+    if side >= MIN_GRID:
+        return BIG_LAYOUT, GridConfig(side, (0, 1, 2), base)
+    for layout in LAYOUTS:
+        if layout.total_bytes < MIN_BASE_FOR_PRED_GRID:
+            break
+        side = _grid_side(memory_size - layout.total_bytes, 1, MAX_PRED_GRID)
+        if side >= MIN_GRID:
+            return layout, GridConfig(side, (2,), layout.total_bytes)
     return choose_layout(memory_size), None
 
 
@@ -88,7 +106,7 @@ def _base_rows(size: int, inside: bool) -> tuple[int, ...]:
     return tuple(rows)
 
 
-@lru_cache(maxsize=2 * (40 * 40 + 20 * 20))
+@cache
 def ruled_out_mask(size: int, ox: int, oy: int, inside: bool) -> int:
     """Cells ruled out by an inside / outside reading at cell (ox, oy)."""
     rows = _base_rows(size, inside)
