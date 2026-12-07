@@ -17,8 +17,10 @@ def test_memory_plan():
     assert not layout.breed_bits  # frame origin = breeding centre
     layout, cfg = memory_plan(8)
     assert layout.total_bytes == 8 and cfg is None
-    assert memory_plan(4) == (None, None)
-    for size in range(5, 1025, 7):
+    assert memory_plan(3) == (None, None)
+    layout, cfg = memory_plan(128)  # finer predator map beside the 19-byte layout
+    assert layout.total_bytes == 19 and cfg.size == 28 and cfg.zones == (2,)
+    for size in range(4, 1025, 7):
         layout, cfg = memory_plan(size)
         used = layout.total_bytes + (len(cfg.zones) * cfg.nbytes if cfg else 0)
         assert used <= size
