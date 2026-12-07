@@ -4,8 +4,8 @@ Group 9 uses north-positive relative Y coordinates throughout these helpers.
 """
 
 from collections.abc import Iterator, Sequence
-from itertools import combinations, product
-from math import hypot
+from itertools import chain, combinations, product
+from math import ceil, floor, hypot, sqrt
 
 Point = tuple[float, float]
 Route = tuple[int, int, int, int]
@@ -32,6 +32,31 @@ def exposure(position: Point, velocity: Point, days: int, predator: Point) -> in
         < RADIUS + 15
         for day in range(1, days + 1)
     )
+
+
+def direct_routes(
+    position: Point, center: Point, velocities: Sequence[Point]
+) -> Iterator[tuple[int, float, Route]]:
+    """Find whole-day passes through the interior, even with parallel currents."""
+    dx, dy = delta(position[0], center[0]), delta(position[1], center[1])
+    radius_sq = (RADIUS - 40) ** 2
+    for wrap_x, wrap_y in product(range(-2, 3), repeat=2):
+        x, y = dx + wrap_x * SIZE, dy + wrap_y * SIZE
+        for depth, (vx, vy) in enumerate(velocities):
+            speed_sq = vx * vx + vy * vy
+            if speed_sq == 0:
+                continue
+            # Intersect the current's line with a smaller disk around the target.
+            cross = x * vy - y * vx
+            chord_sq = radius_sq - cross * cross / speed_sq
+            if chord_sq < 0:
+                continue
+            mid = (x * vx + y * vy) / speed_sq
+            half = sqrt(chord_sq / speed_sq)
+            first, last = max(1, ceil(mid - half)), min(255, floor(mid + half))
+            if first <= last:
+                for days in (first, (first + last) // 2, last):
+                    yield days, 0.0, (depth, days, depth, 0)
 
 
 def rounded_routes(
@@ -87,25 +112,32 @@ def travel_plan(
         (center[0] + dy, center[1] - dx),
     )
     candidates: dict[Route, float] = {}
-    for target in targets:
-        for total, error, route in rounded_routes(position, target, velocities):
-            first, days_a, second, days_b = route
-            ax, ay = velocities[first]
-            bx, by = velocities[second]
-            end = (
-                position[0] + days_a * ax + days_b * bx,
-                position[1] + days_a * ay + days_b * by,
-            )
-            inset = distance(end, center)
-            # Keep at least 35 km for map error even after rounding the route.
-            if inset > RADIUS - 35:
-                continue
-            clearance = distance(end, predator) if predator is not None else SIZE
-            if clearance < RADIUS + 35:
-                continue
-            lateness = max(0, total - deadline) if deadline is not None else 0
-            score = total + 3 * lateness + inset / 100 + error / 100
-            candidates[route] = min(score, candidates.get(route, float("inf")))
+    routes = chain(
+        direct_routes(position, center, velocities),
+        *(rounded_routes(position, target, velocities) for target in targets),
+    )
+    for total, error, route in routes:
+        first, days_a, second, days_b = route
+        if days_a == 0:
+            route = (second, days_b, second, 0)
+        elif days_b == 0:
+            route = (first, days_a, first, 0)
+        ax, ay = velocities[first]
+        bx, by = velocities[second]
+        end = (
+            position[0] + days_a * ax + days_b * bx,
+            position[1] + days_a * ay + days_b * by,
+        )
+        inset = distance(end, center)
+        # Keep at least 35 km for map error even after rounding the route.
+        if inset > RADIUS - 35:
+            continue
+        clearance = distance(end, predator) if predator is not None else SIZE
+        if clearance < RADIUS + 35:
+            continue
+        lateness = max(0, total - deadline) if deadline is not None else 0
+        score = total + 3 * lateness + inset / 100 + error / 100
+        candidates[route] = min(score, candidates.get(route, float("inf")))
 
     if not candidates:
         return None
@@ -119,10 +151,10 @@ def travel_plan(
         if lower_bound >= best_score:
             break
         first, first_days, second, second_days = route
-        for a, days_a, b, days_b in (
-            route,
-            (second, second_days, first, first_days),
-        ):
+        orders = (route,)
+        if second_days:
+            orders += ((second, second_days, first, first_days),)
+        for a, days_a, b, days_b in orders:
             midpoint = (
                 position[0] + days_a * velocities[a][0],
                 position[1] + days_a * velocities[a][1],

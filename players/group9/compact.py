@@ -5,21 +5,33 @@ offspring capacity head for a nursery. A sighting corrects the estimated map;
 if danger overlaps the destination, the jellyfish aims for the safer side.
 """
 
-from math import cos, floor, hypot, sin, tau
+from itertools import pairwise, product
+from math import ceil, cos, floor, hypot, sin, sqrt, tau
 
 from core.action import Action
-from core.constants import OCEAN_SIZE, ZONE_RADIUS
+from core.constants import (
+    DAYS_PER_SEASON,
+    DAYS_PER_YEAR,
+    EAT_DAYS_PER_OFFSPRING,
+    EAT_DAYS_TO_MATURE,
+    OCEAN_SIZE,
+    ZONE_RADIUS,
+)
 from core.depth import Depth
 from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
+from players.group9.low_memory import low_memory_action
 
 # All distances below are in map cells. One complete trip around the ocean is 256.
 _CELL = OCEAN_SIZE / 256
 _RADIUS = ZONE_RADIUS / _CELL
 _FOOD, _NURSERY, _DANGER = 2, 4, 6
 _DEPTHS = tuple(Depth)
-_SEARCH_DEPTHS = (Depth.SURFACE, Depth.SHALLOW, Depth.MEDIUM)
+_APPROACH_DAYS = (1, 2, 3, 5, 8, 13, 21)
+_ALIGNED_APPROACH_DAYS = (*_APPROACH_DAYS, 28)
+_FIRST_BIRTH_FOOD_DAYS = EAT_DAYS_TO_MATURE + EAT_DAYS_PER_OFFSPRING
+_TORUS_IMAGES = tuple(product((-256, 0, 256), repeat=2))
 
 # Two compass readings per byte. Zero means unseen; 1..15 name compass sectors.
 # This lookup contains only geometry and the four speeds given by the game.
@@ -86,8 +98,38 @@ def _observe_currents(snapshot: JellyfishSnapshot) -> tuple[int, int, int, int]:
     slot, half = divmod(snapshot.depth, 2)
     shift = 4 * half
     snapshot.memory[slot] = (snapshot.memory[slot] & ~(15 << shift)) | (sector << shift)
-    first, second = snapshot.memory[0], snapshot.memory[1]
+    return _read_headings(snapshot.memory)
+
+
+def _read_headings(memory: bytearray) -> tuple[int, int, int, int]:
+    first, second = memory[0], memory[1]
     return first & 15, first >> 4, second & 15, second >> 4
+
+
+def _aligned_with_surface(headings: tuple[int, int, int, int]) -> bool:
+    return all(
+        (heading - headings[0]) % _SECTORS in (0, 1, _SECTORS - 1)
+        for heading in headings[1:]
+    )
+
+
+def _can_reverse(
+    headings: tuple[int, int, int, int], snapshot: JellyfishSnapshot
+) -> bool:
+    """Check that the currents can hold position despite compass rounding."""
+    sector = 360 / _SECTORS
+    bearings = sorted(
+        (snapshot.heading % 360, 0.0)
+        if depth == snapshot.depth
+        else ((headings[depth] - 1) * sector, sector / 2)
+        for depth in _DEPTHS
+    )
+    first, error = bearings[0]
+    bearings.append((first + 360, error))
+    return all(
+        right - left + left_error + right_error < 180
+        for (left, left_error), (right, right_error) in pairwise(bearings)
+    )
 
 
 def _danger_cost(danger: Point | None, x: float, y: float) -> float:
@@ -95,6 +137,39 @@ def _danger_cost(danger: Point | None, x: float, y: float) -> float:
         return 0.0
     # We saw part of a predator zone. Give that spot a berth smaller than its radius.
     return 3 * max(0.0, (0.9 * _RADIUS) ** 2 - _distance_sq(danger, x, y))
+
+
+def _feeding_pass(center: Point, drift: Point) -> tuple[int, int] | None:
+    """First and last whole days inside a conservative interior of the zone."""
+    vx, vy = drift
+    x, y = center
+    speed_sq = vx * vx + vy * vy
+    cross = vx * y - vy * x
+    chord_sq = (0.85 * _RADIUS) ** 2 - cross * cross / speed_sq
+    if chord_sq <= 0:
+        return None
+    middle = (vx * x + vy * y) / speed_sq
+    half_days = sqrt(chord_sq / speed_sq)
+    return ceil(middle - half_days), floor(middle + half_days)
+
+
+def _overlap_days(window: tuple[int, int] | None, start: int, stop: int) -> int:
+    if window is None:
+        return 0
+    return max(0, min(stop, window[1]) - max(start, window[0]) + 1)
+
+
+def _clear_feeding_pass(danger: Point, drift: Point, days: int) -> bool:
+    """Check the whole drift segment against wrapping images of the hazard."""
+    vx, vy = drift
+    speed_sq = vx * vx + vy * vy
+    clearance_sq = (1.16 * _RADIUS) ** 2
+    for wrap_x, wrap_y in _TORUS_IMAGES:
+        x, y = danger[0] + wrap_x, danger[1] + wrap_y
+        closest_day = min(days, max(0.0, (vx * x + vy * y) / speed_sq))
+        if (x - vx * closest_day) ** 2 + (y - vy * closest_day) ** 2 < clearance_sq:
+            return False
+    return True
 
 
 class CompactPolicy(Player):
@@ -112,8 +187,134 @@ class CompactPolicy(Player):
         )
         inside = snapshot.in_breeding_zone if breeding else snapshot.in_feeding_zone
         if len(snapshot.memory) < 8:
-            return self._simple(snapshot, breeding, inside)
+            return low_memory_action(snapshot, breeding, inside, self.rng)
 
+        action = self._navigate(snapshot, breeding, inside)
+        if (
+            breeding
+            and not inside
+            and not snapshot.in_predator_zone
+            and action.depth < snapshot.depth
+            and self._safer_nursery_step(snapshot, action.depth)
+        ):
+            return Action(snapshot.depth)
+        if (
+            snapshot.season == Season.SPRING
+            and not inside
+            and not snapshot.in_predator_zone
+            and action.depth != Depth.DEEP
+            and self._pace_feeding_approach(snapshot, action.depth)
+        ):
+            return Action(Depth.DEEP)
+        return action
+
+    def _safer_nursery_step(self, snapshot: JellyfishSnapshot, course: Depth) -> bool:
+        """Apply Group 7's predator avoidance to a short step near the nursery."""
+        age = snapshot.age_days
+        lead = 3 * DAYS_PER_SEASON + 1 - snapshot.day_of_year
+        age_at_winter = age + max(0, lead)
+        age_at_next_winter = age + lead + DAYS_PER_YEAR
+        if age >= DAYS_PER_YEAR:
+            return False
+        if not age_at_winter < self.lifetime_days <= age_at_next_winter:
+            return False  # Apply this to a young jellyfish's only breeding winter.
+
+        center = _read_site(snapshot.memory, _NURSERY)
+        danger = _read_site(snapshot.memory, _DANGER)
+        if center is None or danger is None:
+            return False
+        interior_sq = (0.75 * _RADIUS) ** 2
+        if _distance_sq(center, 0, 0) > interior_sq:
+            return False
+        if _distance_sq(danger, 0, 0) <= _RADIUS**2:
+            return False  # The estimate disagrees with today's observation.
+
+        # Only the current layer's heading and speed are known exactly.
+        vx, vy = snapshot.velocity[0] / _CELL, snapshot.velocity[1] / _CELL
+        if _distance_sq(danger, vx, vy) < (_RADIUS + 4) ** 2:
+            return False
+        if _distance_sq(center, vx, vy) > interior_sq:
+            return False
+
+        headings = _read_headings(snapshot.memory)
+        if 0 in headings:
+            return False
+        ax, ay = _DRIFT[course][headings[course]]
+        error = 2 * course.speed / _CELL * sin(tau / (4 * _SECTORS))
+        if _distance_sq(danger, ax, ay) >= (_RADIUS - error) ** 2:
+            return False
+
+        # Waiting on a safer current can cost the nursery pass in one-way flow.
+        return _can_reverse(headings, snapshot)
+
+    def _pace_feeding_approach(
+        self, snapshot: JellyfishSnapshot, course: Depth
+    ) -> bool:
+        """Use Group 7's seasonal timing idea for a young jellyfish's only winter."""
+        age = snapshot.age_days
+        lead = DAYS_PER_SEASON + 1 - snapshot.day_of_year
+        age_at_winter = age + lead + 2 * DAYS_PER_SEASON
+        if age >= DAYS_PER_YEAR or not 7 <= lead <= 65:
+            return False
+        if not age_at_winter < self.lifetime_days <= age_at_winter + DAYS_PER_YEAR:
+            return False
+
+        center = _read_site(snapshot.memory, _FOOD)
+        headings = _read_headings(snapshot.memory)
+        if (
+            center is None
+            or 0 in headings
+            or headings[course] != headings[Depth.DEEP]
+            or _aligned_with_surface(headings)
+        ):
+            return False
+
+        # A nine-sector gap implies one-way drift even with rounding error.
+        ordered = sorted(headings)
+        gap = max(
+            ordered[0] + _SECTORS - ordered[-1],
+            *(b - a for a, b in pairwise(ordered)),
+        )
+        if gap < 9:
+            return False
+
+        sensed = snapshot.velocity[0] / _CELL, snapshot.velocity[1] / _CELL
+        drift = (
+            sensed
+            if snapshot.depth == Depth.DEEP
+            else _DRIFT[Depth.DEEP][headings[Depth.DEEP]]
+        )
+        vx, vy = drift
+        speed = hypot(vx, vy)
+        x, y = center
+        along = (vx * x + vy * y) / speed
+        across = abs(vx * y - vy * x) / speed
+        # Start well upstream and close to the same lane as the slow current.
+        if along < 1.4 * _RADIUS or across > 0.52 * _RADIUS:
+            return False
+
+        slow = _feeding_pass(center, drift)
+        if slow is None or not slow[0] <= lead <= slow[1]:
+            return False
+        end = min(lead + DAYS_PER_SEASON - 1, self.lifetime_days - age - 1)
+        slow_days = _overlap_days(slow, lead, end)
+        if slow_days < _FIRST_BIRTH_FOOD_DAYS:
+            return False
+
+        cx, cy = (
+            sensed if course == snapshot.depth else _DRIFT[course][headings[course]]
+        )
+        faster = _feeding_pass((x - (cx - vx), y - (cy - vy)), drift)
+        fast_days = _overlap_days(faster, lead, end)
+        if fast_days >= _FIRST_BIRTH_FOOD_DAYS or slow_days - fast_days < 2:
+            return False
+
+        danger = _read_site(snapshot.memory, _DANGER)
+        return danger is None or _clear_feeding_pass(danger, drift, min(end, slow[1]))
+
+    def _navigate(
+        self, snapshot: JellyfishSnapshot, breeding: bool, inside: bool
+    ) -> Action:
         headings = _observe_currents(snapshot)
         site = _NURSERY if breeding else _FOOD
         self._update_map(snapshot, site)
@@ -124,19 +325,31 @@ class CompactPolicy(Player):
         # Sample each layer once. The currents then stay fixed for the whole run.
         if 0 in headings:
             return Action(Depth(headings.index(0)))
+        if headings.count(headings[0]) == len(_DEPTHS):
+            # The compass gives us a single direction, so use speed to pace a pass.
+            return Action(Depth.DEEP if inside else Depth.SURFACE)
         currents = tuple(_DRIFT[d][headings[d]] for d in _DEPTHS)
         center = _read_site(snapshot.memory, site)
         if center is None:
-            return self._explore(snapshot)
+            return Action(self._search_with_currents(snapshot.depth, currents))
 
         goal = self._safe_side(center, danger)
+        # Currents within a sector of Surface can change speed but cannot reverse.
+        aligned = _aligned_with_surface(headings)
         if inside:
+            if aligned and _danger_cost(danger, *currents[Depth.DEEP]) == 0:
+                return Action(Depth.DEEP)
             return Action(self._hold(goal, danger, currents))
         if _distance_sq(goal, 0, 0) <= 4:
             goal = center  # The estimated safe side was just outside the patch.
+        course = self._quick_course(goal, danger, currents, aligned)
+        if course is not None:
+            return Action(course)
         goal = self._detour(goal, danger)
         course = self._travel(goal, danger, currents)
-        return self._explore(snapshot) if course is None else Action(course)
+        if course is None:
+            course = self._search_with_currents(snapshot.depth, currents)
+        return Action(course)
 
     @staticmethod
     def _safe_side(goal: Point, danger: Point | None) -> Point:
@@ -248,6 +461,29 @@ class CompactPolicy(Player):
         return best_depth
 
     @staticmethod
+    def _quick_course(
+        goal: Point, danger: Point | None, currents: tuple[Point, ...], aligned: bool
+    ) -> Depth | None:
+        """Look for an early arrival inside the target with a clear approach."""
+        horizons = _ALIGNED_APPROACH_DAYS if aligned else _APPROACH_DAYS
+        for days in horizons:
+            best_depth, closest = None, (0.5 * _RADIUS) ** 2
+            for depth, (vx, vy) in zip(_DEPTHS, currents):
+                x, y = vx * days, vy * days
+                distance = _distance_sq(goal, x, y)
+                if distance >= closest:
+                    continue
+                if danger is not None and any(
+                    _distance_sq(danger, x * fraction, y * fraction) < _RADIUS**2
+                    for fraction in (0.25, 0.5, 0.75, 1.0)
+                ):
+                    continue
+                best_depth, closest = depth, distance
+            if best_depth is not None:
+                return best_depth
+        return None
+
+    @staticmethod
     def _travel(
         goal: Point, danger: Point | None, currents: tuple[Point, ...]
     ) -> Depth | None:
@@ -278,24 +514,21 @@ class CompactPolicy(Player):
                 return best_depth
         return None
 
-    def _simple(
-        self, snapshot: JellyfishSnapshot, breeding: bool, inside: bool
-    ) -> Action:
-        """In small-memory games remember the current that last entered the target."""
-        if snapshot.in_predator_zone:
-            return Action(Depth.SURFACE)
-        if inside:
-            if snapshot.depth != Depth.DEEP:
-                snapshot.memory[0] = (breeding << 2) | snapshot.depth
-            return Action(Depth.DEEP)
-        if snapshot.depth == Depth.DEEP:
-            last_target, entry_depth = divmod(snapshot.memory[0], 4)
-            if last_target == breeding:
-                return Action(Depth(entry_depth))
-        return self._explore(snapshot)
-
-    def _explore(self, snapshot: JellyfishSnapshot) -> Action:
-        # Ride one current for a while, so the search covers new water.
-        if snapshot.depth == Depth.DEEP or self.rng.randrange(12) == 0:
-            return Action(self.rng.choice(_SEARCH_DEPTHS))
-        return Action(snapshot.depth)
+    def _search_with_currents(
+        self, current_depth: Depth, currents: tuple[Point, ...]
+    ) -> Depth:
+        """Alternate surface passes with the layer that moves farthest sideways."""
+        sx, sy = currents[Depth.SURFACE]
+        scale = _CELL / hypot(sx, sy)
+        sideways = tuple(abs(sx * y - sy * x) * scale for x, y in currents)
+        lateral = max(_DEPTHS[1:], key=sideways.__getitem__)
+        speed = sideways[lateral]
+        if speed < 0.1:
+            return Depth.SURFACE
+        if current_depth == Depth.SURFACE:
+            return lateral if self.rng.randrange(18) == 0 else Depth.SURFACE
+        # Randomized leg lengths spread founders across lanes without another byte.
+        shift_days = min(75, ceil(225 / speed))
+        if current_depth == lateral and self.rng.randrange(shift_days):
+            return lateral
+        return Depth.SURFACE
