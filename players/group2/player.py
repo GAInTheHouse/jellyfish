@@ -28,7 +28,7 @@ from core.depth import Depth
 from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
-from players.group2.low_memory import one_byte
+from players.group2.low_memory import navigate
 
 OCEAN_SIZE = 1000.0
 SPEEDS = tuple(d.speed for d in Depth)
@@ -484,7 +484,7 @@ class Player2(Player):
     def act(self, snapshot: JellyfishSnapshot) -> Action:
         s = snapshot
         if self.memory_size < REQUIRED_BYTES:
-            return one_byte(self.rng, s)
+            return navigate(self.rng, s)
 
         state = JellyState.load(s.memory)
         is_founder = s.birth_year == 1 and s.birth_day_of_year == 1
