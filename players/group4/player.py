@@ -24,6 +24,7 @@ _SEARCH_DEPTHS = (
 
 _SECTORS = 15
 
+
 def _wrap(x):
     return (x + 128) % 256 - 128
 
