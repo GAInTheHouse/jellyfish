@@ -39,15 +39,21 @@ def test_zero_capacity_never_departs_for_breeding():
     assert not should_leave_for_breeding(166, 100, reproduction_capacity=0)
 
 
-def test_shipped_default_is_season_and_predator():
+def test_shipped_default_includes_the_one_way_rescues():
     from players.group3.strategies import Strategies
 
     os.environ.pop("GROUP3_STRATEGIES", None)
     shipped = Strategies.resolve(None)
-    assert shipped.label() == "season+predator"
+    assert shipped.label() == "season+predator+sprint+rim+park"
     assert shipped.season and shipped.predator
-    assert not shipped.stagger and not shipped.linalg
-    assert Strategies.resolve("full").label() == "full"
+    assert shipped.sprint and shipped.rim and shipped.park
+    assert not shipped.stagger and not shipped.linalg and not shipped.clear
+    full = Strategies.resolve("full")
+    assert full.label() == "full"
+    assert not full.sprint and not full.rim and not full.park
+    assert (
+        Strategies.resolve("sprint+clear+rim+park").label() == "sprint+clear+rim+park"
+    )
 
 
 def test_feeding_departure_aims_at_the_start_of_summer():

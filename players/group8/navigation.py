@@ -90,8 +90,29 @@ def _best_direct(
     velocities: Velocities,
     pred: Vector | None,
     weight: float,
+    deadline: float | None = None,
 ) -> Route | None:
     solutions = _pair_solutions(velocities, offsets)
+    if deadline is not None:
+        # Reuse existing two-current solutions; no extra search or stored state.
+        best = None
+        for days, i, a, j, b in solutions:
+            if days > deadline or days < 0.5:
+                continue
+            for u, duration, v, remaining in ((i, a, j, b), (j, b, i, a)):
+                if duration < 0.5:
+                    continue
+                risk = 0.0
+                if pred is not None:
+                    vu = velocities[u]
+                    corner = (start[0] + vu[0] * duration, start[1] + vu[1] * duration)
+                    risk = predator_days(start, vu, duration, pred)
+                    risk += predator_days(corner, velocities[v], remaining, pred)
+                if risk > 1e-9:
+                    continue
+                if best is None or days > best.days:
+                    best = Route(u, days, days)
+        return best
     if pred is None:
         found = min(solutions, default=None)
         if found is None:
@@ -121,10 +142,13 @@ def plan(
     velocities: Velocities,
     pred: Vector | None = None,
     weight: float = 0.0,
+    deadline: float | None = None,
 ) -> Route | None:
     """Cheapest route from `pos` to any of the aim points."""
     offsets = [w for aim in aims for w in _wrapped(delta(pos, aim))]
-    best = _best_direct(pos, offsets, velocities, pred, weight)
+    best = _best_direct(pos, offsets, velocities, pred, weight, deadline)
+    if deadline is not None:
+        return best
     if best is None:
         # the currents point into a narrow cone: allow more laps of the torus
         far = tuple(k * OCEAN_SIZE for k in range(-4, 5))

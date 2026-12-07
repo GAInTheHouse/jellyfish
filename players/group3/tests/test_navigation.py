@@ -260,6 +260,47 @@ def test_depth_index_for_plan_day_follows_depth_order():
     assert depths == [0, 0, 2, 3, 3, 3]
 
 
+# ------------------------------------------------ one-way current rescues
+def test_days_to_leave_disk_times_the_exit():
+    # 150 km south of the center (y grows south). North is negative y.
+    south_of_center = (0.0, 150.0)
+    assert navigation.days_to_leave_disk(south_of_center, (0.0, -40.0)) == 8.75
+    assert navigation.days_to_leave_disk(south_of_center, (0.0, 40.0)) == 1.25
+    assert navigation.days_to_leave_disk((0.0, 250.0), (0.0, -40.0)) == 0.0
+
+
+def test_fastest_exit_sprints_when_every_current_goes_north():
+    # Speeds 40, 20, 10, 5, all due north. The south rim is behind them.
+    velocities = [(0.0, -40.0), (0.0, -20.0), (0.0, -10.0), (0.0, -5.0)]
+    assert navigation.velocities_share_half_plane(velocities)
+    assert navigation.depth_fastest_exit(velocities, (0.0, 150.0)) == 0
+    spanning = velocities_for_headings([90, 270, 0, 180])
+    assert not navigation.velocities_share_half_plane(spanning)
+
+
+def test_clearing_jog_picks_the_sideways_current():
+    # Road runs north. Predator dead ahead. Only the eastbound current helps.
+    velocities = [(0.0, -40.0), (10.0, 0.0), (0.0, -10.0), (0.0, -5.0)]
+    assert navigation.depth_to_clear_disk(velocities, (0.0, -300.0), (0.0, -40.0)) == 1
+    # Already missing by more than the radius plus the graze margin.
+    assert (
+        navigation.depth_to_clear_disk(velocities, (250.0, -300.0), (0.0, -40.0))
+        is None
+    )
+
+
+def test_safe_hold_prefers_the_slow_current_that_stays_out():
+    # Zone center 100 km north. Predator another 250 km north. Deep waits longest.
+    velocities = [(0.0, -40.0), (0.0, -20.0), (0.0, -10.0), (0.0, -5.0)]
+    zone_offset = (0.0, -100.0)
+    predator_offset = (0.0, -350.0)
+    index, days = navigation.depth_longest_safe_hold(
+        velocities, zone_offset, predator_offset
+    )
+    assert index == 3
+    assert days > navigation.safe_hold_days(zone_offset, predator_offset, velocities[0])
+
+
 # ------------------------------------------------ safe anchor and fleeing
 def test_safe_anchor_keeps_a_center_far_from_the_predator():
     center = (0.0, 0.0)
