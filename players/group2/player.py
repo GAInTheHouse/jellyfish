@@ -3,7 +3,9 @@
 Learn the four currents, dead-reckon from the founder's birthplace, find the
 zones, then feed in summer and breed in winter; offspring inherit the map.
 
-* all state fits in REQUIRED_BYTES (31) bytes of bit-packed memory;
+* all state fits in REQUIRED_BYTES (31) bytes of bit-packed memory; with less
+  memory (down to SLAB_MIN_BYTES, 19) the same logic runs on a smaller layout
+  (SLABS), and below that low_memory.py takes over;
 * departures are timed so jellyfish reach breeding just as winter starts;
 * parents spawn at the point of the breeding zone closest (in travel days)
   to the feeding zone;
@@ -12,16 +14,18 @@ zones, then feed in summer and breed in winter; offspring inherit the map.
 Sections:
   1. memory      - bit-packed state layout (JellyState)
   2. geometry    - torus maths, zone estimates, two-current routes
-  3. Low memory    - runs below REQUIRED_BYTES; see low_memory.py
+  3. low memory  - runs below SLAB_MIN_BYTES; see low_memory.py
   4. player      - the Player2 decision logic
 """
 
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import pairwise
 from math import atan2, cos, hypot, pi, radians, sin
+from typing import NamedTuple
 
 from core.action import Action
 from core.depth import Depth
@@ -31,6 +35,7 @@ from core.snapshot import JellyfishSnapshot
 from players.group2.low_memory import navigate
 
 OCEAN_SIZE = 1000.0
+HALF_OCEAN = OCEAN_SIZE / 2
 SPEEDS = tuple(d.speed for d in Depth)
 
 
@@ -84,21 +89,156 @@ LAYOUT: tuple[tuple[str, int], ...] = (
     ("chord_entry_y", 10),
 )
 
-TOTAL_BITS = sum(bits for _, bits in LAYOUT)
-REQUIRED_BYTES = (TOTAL_BITS + 7) // 8
 
-POSITION_BITS = 16
-COORD_BITS = 10
-HEADING_BITS = 6
+class Layout(NamedTuple):
+    """The fields kept in memory: (name, shift, mask) for each, and their size."""
+
+    table: tuple[tuple[str, int, int], ...]
+    names: frozenset[str]
+    nbytes: int
+    widths: dict[str, int]
+
+
+def make_layout(
+    drop: frozenset[str] = frozenset(),
+    extra: tuple[tuple[str, int], ...] = (),
+    narrow: dict[str, int] | None = None,
+) -> Layout:
+    """LAYOUT without the `drop` fields, plus any `extra` ones. Dropped fields
+    are not stored: they start every day at their default and anything
+    written to them is lost. `narrow` stores a field with fewer bits."""
+    narrow = narrow or {}
+    kept = [
+        (name, narrow.get(name, bits)) for name, bits in LAYOUT if name not in drop
+    ] + list(extra)
+    table, shift = [], 0
+    for name, bits in kept:
+        table.append((name, shift, (1 << bits) - 1))
+        shift += bits
+    return Layout(
+        tuple(table),
+        frozenset(n for n, _ in kept),
+        (shift + 7) // 8,
+        {**dict(LAYOUT), **dict(extra), **dict(kept)},
+    )
+
+
+TOTAL_BITS = sum(bits for _, bits in LAYOUT)
+FULL = make_layout()
+REQUIRED_BYTES = FULL.nbytes
+
+# Default for every field that is not stored.
+GENE_DEFAULTS = {"gene_spawn_dir": 4, "gene_spawn_radius": 1, "gene_buffer": 2}
+# The founder is born in the breeding zone, so its location is always known.
+FIELD_DEFAULTS = (
+    {name: 0 for name, _ in LAYOUT}
+    | {"explore_next": 0, "breed_seen": 1}
+    | GENE_DEFAULTS
+)
+
+# Smaller layouts for memory between the 1-byte strategy and REQUIRED_BYTES.
+# Each drops the least valuable fields of the one before it.
+_NO_INSIDE = frozenset(
+    ("feed_inside_x", "feed_inside_y", "breed_inside_x", "breed_inside_y")
+)
+_NO_SPAWN = frozenset(
+    ("spawn_valid", "spawn_x", "spawn_y", "gene_spawn_dir", "gene_spawn_radius")
+)
+_NO_CHORD = frozenset(
+    (
+        "feed_was_inside",
+        "breed_was_inside",
+        "pred_was_inside",
+        "chord_zone",
+        "chord_entry_x",
+        "chord_entry_y",
+    )
+)
+# The smallest layout visits the exploration lattice in order, so it keeps a
+# 4-bit waypoint index instead of a visited bit per waypoint.
+_NO_VISITED = frozenset(("explore_visited", "gene_buffer", "breed_seen"))
+EXTRA_FIELDS = (("explore_next", 4),)
+_NO_PREDATOR = frozenset(("pred_x", "pred_y", "pred_seen"))
+# Without a stored route the next leg is replanned from the current position
+# every day, which gives much the same path.
+_NO_ROUTE = frozenset(
+    ("goal", "leg_a_depth", "leg_b_depth", "leg_a_days", "leg_b_days")
+)
+
+
+def _narrow(pos: int, heading: int, feed: int, breed: int) -> dict[str, int]:
+    return {
+        "pos_x": pos,
+        "pos_y": pos,
+        **{f"heading_{d}": heading for d in range(4)},
+        "feed_x": feed,
+        "feed_y": feed,
+        "breed_x": breed,
+        "breed_y": breed,
+    }
+
+
+_NO_FLAG = frozenset(("initialised",))
+NARROWINGS = (
+    _narrow(16, 6, 10, 8),
+    _narrow(12, 6, 10, 8),
+    _narrow(12, 5, 8, 8),
+    _narrow(10, 5, 8, 7),
+    _narrow(10, 4, 7, 6),
+    _narrow(9, 4, 6, 4),
+)
+SLABS: tuple[Layout, ...] = (
+    FULL,
+    make_layout(_NO_INSIDE),
+    make_layout(_NO_INSIDE | _NO_SPAWN),
+    make_layout(_NO_INSIDE | _NO_SPAWN | _NO_CHORD),
+    make_layout(
+        _NO_INSIDE | _NO_SPAWN | _NO_CHORD | _NO_VISITED,
+        extra=EXTRA_FIELDS,
+    ),
+    make_layout(
+        _NO_INSIDE | _NO_SPAWN | _NO_CHORD | _NO_VISITED | _NO_PREDATOR,
+        extra=EXTRA_FIELDS,
+    ),
+    *(
+        make_layout(
+            _NO_INSIDE
+            | _NO_SPAWN
+            | _NO_CHORD
+            | _NO_VISITED
+            | _NO_PREDATOR
+            | _NO_ROUTE
+            | _NO_FLAG,
+            extra=EXTRA_FIELDS,
+            narrow=narrow,
+        )
+        for narrow in NARROWINGS
+    ),
+)
+
+
+# Below this, low_memory.navigate scored higher than the compact layouts.
+SLAB_MIN_BYTES = 19
+
+
+def layout_for(memory_size: int) -> Layout | None:
+    """The richest layout that fits, or None for the low-memory strategy."""
+    if memory_size < SLAB_MIN_BYTES:
+        return None
+    return next((slab for slab in SLABS if slab.nbytes <= memory_size), None)
+
+
 CHORD_ZONE_CODES = {"feed": 1, "breed": 2, "pred": 3}
 
-# Points stored as signed offsets from the origin: prefix -> (bits, km per step).
+# Points stored as signed offsets from the origin: prefix -> (bits, km per step)
+# at full width; each bit dropped doubles the step.
 #   breed:        true centre is within 200 km of the origin -> +-256 km range
 #   breed_inside: any breeding-zone point is within 400 km   -> +-512 km range
 #   spawn:        a point inside the breeding zone           -> +-512 km range
 OFFSET_POINTS = {"breed": (8, 2.0), "breed_inside": (9, 2.0), "spawn": (9, 2.0)}
 GENE_FIELDS = ("gene_spawn_dir", "gene_spawn_radius", "gene_buffer")
-FIELD_BITS: dict[str, int] = dict(LAYOUT)
+FIELD_BITS: dict[str, int] = dict(LAYOUT) | dict(EXTRA_FIELDS)
+FULL_POSITION_BITS = FIELD_BITS["pos_x"]
 
 
 # ---------------------------------------------------------------- quantising
@@ -112,6 +252,14 @@ def decode_coord(code: int, bits: int) -> float:
     return code * OCEAN_SIZE / (1 << bits)
 
 
+def encode_coord_random(value: float, bits: int, rng: random.Random) -> int:
+    """Like encode_coord, but rounds up with probability equal to the remainder."""
+    steps = 1 << bits
+    scaled = value % OCEAN_SIZE / OCEAN_SIZE * steps
+    code = int(scaled)
+    return (code + (rng.random() < scaled - code)) % steps
+
+
 def encode_offset(value: float, bits: int, step: float) -> int:
     """Signed offset from the origin (shortest way round the torus), clamped."""
     offset = (value + OCEAN_SIZE / 2) % OCEAN_SIZE - OCEAN_SIZE / 2
@@ -123,13 +271,13 @@ def decode_offset(code: int, bits: int, step: float) -> float:
     return ((code - (1 << (bits - 1))) * step) % OCEAN_SIZE
 
 
-def encode_heading(degrees: float) -> int:
-    steps = 1 << HEADING_BITS
+def encode_heading(degrees: float, bits: int) -> int:
+    steps = 1 << bits
     return round(degrees % 360 / 360 * steps) % steps
 
 
-def decode_heading(code: int) -> float:
-    return code * 360 / (1 << HEADING_BITS)
+def decode_heading(code: int, bits: int) -> float:
+    return code * 360 / (1 << bits)
 
 
 # ---------------------------------------------------------------- state
@@ -138,66 +286,87 @@ class JellyState:
     """Decoded memory. Attribute names match LAYOUT."""
 
     values: dict[str, int] = field(default_factory=dict)
+    layout: Layout = FULL
 
     @classmethod
-    def load(cls, memory: bytearray) -> JellyState:
-        packed = int.from_bytes(memory[:REQUIRED_BYTES], "little")
-        values = {}
-        for name, bits in LAYOUT:
-            values[name] = packed & ((1 << bits) - 1)
-            packed >>= bits
-        return cls(values)
+    def load(cls, memory: bytearray, layout: Layout = FULL) -> JellyState:
+        packed = int.from_bytes(memory[: layout.nbytes], "little")
+        values = dict(FIELD_DEFAULTS)
+        for name, shift, mask in layout.table:
+            values[name] = packed >> shift & mask
+        return cls(values, layout)
 
     def save(self, memory: bytearray) -> None:
+        values = self.values
         packed = 0
-        shift = 0
-        for name, bits in LAYOUT:
-            packed |= (self.values[name] & ((1 << bits) - 1)) << shift
-            shift += bits
-        memory[:REQUIRED_BYTES] = packed.to_bytes(REQUIRED_BYTES, "little")
+        for name, shift, mask in self.layout.table:
+            packed |= (values[name] & mask) << shift
+        memory[: self.layout.nbytes] = packed.to_bytes(self.layout.nbytes, "little")
+
+    def initialised(self) -> bool:
+        """Founder setup done. Layouts without the flag use the breeding offset,
+        which the setup writes and which is never zero (offsets are biased)."""
+        if self.stores("initialised"):
+            return bool(self["initialised"])
+        return self["breed_x"] != 0
+
+    def stores(self, name: str) -> bool:
+        """Whether `name` survives from one day to the next."""
+        return name in self.layout.names
 
     # Raw field access -------------------------------------------------
     def __getitem__(self, name: str) -> int:
         return self.values[name]
 
     def __setitem__(self, name: str, value: int) -> None:
-        bits = FIELD_BITS[name]
+        bits = self.layout.widths[name]
         if not 0 <= value < (1 << bits):
             raise ValueError(f"{name}={value} does not fit in {bits} bits")
         self.values[name] = value
 
     # Typed helpers ----------------------------------------------------
     def position(self) -> tuple[float, float]:
-        return (
-            decode_coord(self["pos_x"], POSITION_BITS),
-            decode_coord(self["pos_y"], POSITION_BITS),
-        )
+        bits = self.layout.widths["pos_x"]
+        return decode_coord(self["pos_x"], bits), decode_coord(self["pos_y"], bits)
 
-    def set_position(self, x: float, y: float) -> None:
-        self["pos_x"] = encode_coord(x, POSITION_BITS)
-        self["pos_y"] = encode_coord(y, POSITION_BITS)
+    def set_position(
+        self, x: float, y: float, rng: random.Random | None = None
+    ) -> None:
+        """Store the position; with `rng` and a narrow field, round at random
+        so that small daily moves are not lost to rounding."""
+        bits = self.layout.widths["pos_x"]
+        if rng is None or bits == FULL_POSITION_BITS:
+            self["pos_x"] = encode_coord(x, bits)
+            self["pos_y"] = encode_coord(y, bits)
+        else:
+            self["pos_x"] = encode_coord_random(x, bits, rng)
+            self["pos_y"] = encode_coord_random(y, bits, rng)
 
     def point(self, prefix: str) -> tuple[float, float]:
         """A stored point such as 'feed', 'breed', 'spawn' or 'chord_entry'."""
+        bits = self.layout.widths[f"{prefix}_x"]
         if prefix in OFFSET_POINTS:
-            bits, step = OFFSET_POINTS[prefix]
+            full_bits, full_step = OFFSET_POINTS[prefix]
+            step = full_step * (1 << (full_bits - bits))
             return (
                 decode_offset(self[f"{prefix}_x"], bits, step),
                 decode_offset(self[f"{prefix}_y"], bits, step),
             )
         return (
-            decode_coord(self[f"{prefix}_x"], COORD_BITS),
-            decode_coord(self[f"{prefix}_y"], COORD_BITS),
+            decode_coord(self[f"{prefix}_x"], bits),
+            decode_coord(self[f"{prefix}_y"], bits),
         )
 
     def set_point(self, prefix: str, x: float, y: float) -> None:
+        bits = self.layout.widths[f"{prefix}_x"]
         if prefix in OFFSET_POINTS:
-            bits, step = OFFSET_POINTS[prefix]
+            full_bits, full_step = OFFSET_POINTS[prefix]
+            step = full_step * (1 << (full_bits - bits))
             self[f"{prefix}_x"] = encode_offset(x, bits, step)
             self[f"{prefix}_y"] = encode_offset(y, bits, step)
             return
-        self[f"{prefix}_x"] = encode_coord(x, COORD_BITS)
-        self[f"{prefix}_y"] = encode_coord(y, COORD_BITS)
+        self[f"{prefix}_x"] = encode_coord(x, bits)
+        self[f"{prefix}_y"] = encode_coord(y, bits)
 
     def heading_known(self, depth: int) -> bool:
         return bool(self["known_headings"] >> depth & 1)
@@ -206,10 +375,12 @@ class JellyState:
         return self["known_headings"] == 0b1111
 
     def heading(self, depth: int) -> float:
-        return decode_heading(self[f"heading_{depth}"])
+        return decode_heading(self[f"heading_{depth}"], self.layout.widths["heading_0"])
 
     def set_heading(self, depth: int, degrees: float) -> None:
-        self[f"heading_{depth}"] = encode_heading(degrees)
+        self[f"heading_{depth}"] = encode_heading(
+            degrees, self.layout.widths["heading_0"]
+        )
         self["known_headings"] = self["known_headings"] | (1 << depth)
 
 
@@ -222,7 +393,14 @@ def delta(a: float, b: float) -> float:
 
 
 def dist(x1: float, y1: float, x2: float, y2: float) -> float:
-    return hypot(delta(x1, x2), delta(y1, y2))
+    # delta() inlined: this is the hottest function in the player.
+    dx = (x2 - x1) % OCEAN_SIZE
+    if dx > HALF_OCEAN:
+        dx -= OCEAN_SIZE
+    dy = (y2 - y1) % OCEAN_SIZE
+    if dy > HALF_OCEAN:
+        dy -= OCEAN_SIZE
+    return hypot(dx, dy)
 
 
 @lru_cache(maxsize=64)
@@ -281,10 +459,19 @@ def move_toward(origin: Point, target: Point, distance: float) -> Point:
     )
 
 
+NO_GO_RADIUS = ZONE_RADIUS + PREDATOR_MARGIN
+
+
 def in_no_go(point: Point, predator: Point | None) -> bool:
-    return predator is not None and dist(*point, *predator) <= (
-        ZONE_RADIUS + PREDATOR_MARGIN
-    )
+    if predator is None:
+        return False
+    dx = (predator[0] - point[0]) % OCEAN_SIZE
+    if dx > HALF_OCEAN:
+        dx -= OCEAN_SIZE
+    dy = (predator[1] - point[1]) % OCEAN_SIZE
+    if dy > HALF_OCEAN:
+        dy -= OCEAN_SIZE
+    return hypot(dx, dy) <= NO_GO_RADIUS
 
 
 def safe_point(centre: Point, predator: Point | None) -> Point:
@@ -363,12 +550,117 @@ def chord_estimate(entry: Point, exit_: Point, estimate: Point | None) -> Point 
 # ---------------------------------------------------------------- routes
 def _exposure(start: Point, v: Vector, days: int, predator: Point) -> int:
     """Approximate days of a straight leg spent in predator water."""
+    # A leg that stays farther from the predator than the no-go radius, even
+    # allowing for its own length, cannot be exposed: skip the sampling.
+    if dist(*start, *predator) - hypot(*v) * days > NO_GO_RADIUS + 1e-6:
+        return 0
     stride = max(1, days // 25)
     hits = 0
     for t in range(0, days, stride):
-        if in_no_go((start[0] + v[0] * t, start[1] + v[1] * t), predator):
+        # in_no_go() inlined: this loop runs for every candidate route leg.
+        dx = (predator[0] - (start[0] + v[0] * t)) % OCEAN_SIZE
+        if dx > HALF_OCEAN:
+            dx -= OCEAN_SIZE
+        dy = (predator[1] - (start[1] + v[1] * t)) % OCEAN_SIZE
+        if dy > HALF_OCEAN:
+            dy -= OCEAN_SIZE
+        if hypot(dx, dy) <= NO_GO_RADIUS:
             hits += stride
     return hits
+
+
+LINE_MISS_COST = 0.5  # travel days we would spend to cut 1 km off the miss distance
+LINE_SAME_DIRECTION = 0.995  # cosine: currents this aligned share one line of drift
+LINE_CANDIDATES = 4  # cheapest lines to price for predator exposure
+
+
+def is_collinear(vs: list[Vector]) -> bool:
+    """True when no two currents can be mixed: all drift lies on one line."""
+    return all(
+        abs(vs[i][0] * vs[j][1] - vs[i][1] * vs[j][0]) < 1e-6
+        for i in range(4)
+        for j in range(i + 1, 4)
+    )
+
+
+def _line_route(
+    start: Point, target: Point, vs: list[Vector], predator: Point | None
+) -> tuple[int, int, int, int, int] | None:
+    """Best route when currents cannot be mixed to reach a point exactly.
+
+    Each current drifts along one straight line, which on the torus wraps
+    around and passes every zone's neighbourhood many times. Ride the line
+    to its closest approach to the target: the fastest aligned current for
+    most of the way, the slowest to trim the remainder. A route that misses
+    by less than a zone radius still ends inside the zone.
+    """
+    gx0, gy0 = delta(start[0], target[0]), delta(start[1], target[1])
+    speeds = [hypot(*v) for v in vs]
+    candidates: list[tuple[float, int, int, int, int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for i in range(4):
+        if speeds[i] < 1e-9:
+            continue
+        ux, uy = vs[i][0] / speeds[i], vs[i][1] / speeds[i]
+        aligned = [
+            j
+            for j in range(4)
+            if speeds[j] > 1e-9
+            and vs[j][0] * ux + vs[j][1] * uy >= LINE_SAME_DIRECTION * speeds[j]
+        ]
+        fast = max(aligned, key=lambda j: speeds[j])
+        slow = min(aligned, key=lambda j: speeds[j])
+        if (fast, slow) in seen:
+            continue
+        seen.add((fast, slow))
+        reach = MAX_LEG_DAYS * speeds[fast]
+        laps = int(reach // OCEAN_SIZE) + 1
+        # Lattice images of the target close to the line: for each image along
+        # the line's dominant axis, the nearest two across it.
+        for k in range(-laps, laps + 1):
+            if abs(ux) >= abs(uy):
+                gx = gx0 + k * OCEAN_SIZE
+                cross_at = (gx * uy / ux - gy0) / OCEAN_SIZE
+                images = [
+                    (gx, gy0 + w * OCEAN_SIZE)
+                    for w in (int(cross_at // 1), int(cross_at // 1) + 1)
+                ]
+            else:
+                gy = gy0 + k * OCEAN_SIZE
+                cross_at = (gy * ux / uy - gx0) / OCEAN_SIZE
+                images = [
+                    (gx0 + w * OCEAN_SIZE, gy)
+                    for w in (int(cross_at // 1), int(cross_at // 1) + 1)
+                ]
+            for gx, gy in images:
+                along = gx * ux + gy * uy
+                if along < 1 or along > reach:
+                    continue
+                days_a = int(along // speeds[fast])
+                days_b = round((along - days_a * speeds[fast]) / speeds[slow])
+                if days_a + days_b == 0 or days_b > MAX_LEG_DAYS:
+                    continue
+                end_x = vs[fast][0] * days_a + vs[slow][0] * days_b
+                end_y = vs[fast][1] * days_a + vs[slow][1] * days_b
+                miss = hypot(gx - end_x, gy - end_y)
+                total = days_a + days_b
+                candidates.append(
+                    (total + LINE_MISS_COST * miss, fast, days_a, slow, days_b, total)
+                )
+    if not candidates:
+        return None
+    candidates.sort()
+    best, best_cost = None, float("inf")
+    for cost, a, days_a, b, days_b, total in candidates[:LINE_CANDIDATES]:
+        if predator is not None:
+            mid = (start[0] + vs[a][0] * days_a, start[1] + vs[a][1] * days_a)
+            cost += PREDATOR_DAY_COST * (
+                _exposure(start, vs[a], days_a, predator)
+                + _exposure(mid, vs[b], days_b, predator)
+            )
+        if cost < best_cost:
+            best, best_cost = (a, days_a, b, days_b, total), cost
+    return best
 
 
 def plan_route(
@@ -376,36 +668,45 @@ def plan_route(
 ) -> tuple[int, int, int, int, int] | None:
     """Best two-current route to `target`, checking wrap-around images.
 
-    Returns (depth_a, days_a, depth_b, days_b, total_days) or None.
+    Returns (depth_a, days_a, depth_b, days_b, total_days) or None. When the
+    currents cannot be mixed to reach the target, ride one line of drift.
     """
     dx, dy = delta(start[0], target[0]), delta(start[1], target[1])
+    pairs = []
+    for i in range(4):
+        for j in range(i + 1, 4):
+            det = vs[i][0] * vs[j][1] - vs[i][1] * vs[j][0]
+            if abs(det) >= 1e-6:
+                pairs.append((i, j, det, vs[i][0], vs[i][1], vs[j][0], vs[j][1]))
     routes = []
     for wx in (-1, 0, 1):
         for wy in (-1, 0, 1):
             gx, gy = dx + wx * OCEAN_SIZE, dy + wy * OCEAN_SIZE
-            for i in range(4):
-                for j in range(i + 1, 4):
-                    det = vs[i][0] * vs[j][1] - vs[i][1] * vs[j][0]
-                    if abs(det) < 1e-6:
-                        continue
-                    p = (gx * vs[j][1] - gy * vs[j][0]) / det
-                    q = (vs[i][0] * gy - vs[i][1] * gx) / det
-                    if p < -0.5 or q < -0.5:
-                        continue
-                    na, nb = max(0, round(p)), max(0, round(q))
-                    if 0 < na + nb and na <= MAX_LEG_DAYS and nb <= MAX_LEG_DAYS:
-                        routes.append((na + nb, i, na, j, nb))
+            for i, j, det, ix, iy, jx, jy in pairs:
+                p = (gx * jy - gy * jx) / det
+                q = (ix * gy - iy * gx) / det
+                if p < -0.5 or q < -0.5:
+                    continue
+                na, nb = max(0, round(p)), max(0, round(q))
+                if 0 < na + nb and na <= MAX_LEG_DAYS and nb <= MAX_LEG_DAYS:
+                    routes.append((na + nb, i, na, j, nb))
     if not routes:
-        return None
+        return _line_route(start, target, vs, predator)
     routes.sort()
 
     best, best_cost = None, float("inf")
+    first_leg: dict[tuple[int, int], int] = {}  # first legs all start at `start`
     for total, i, na, j, nb in routes[:12]:
+        if total >= best_cost:
+            break  # sorted by length and exposure only adds cost: nothing can win
         for a, days_a, b, days_b in ((i, na, j, nb), (j, nb, i, na)):
             cost = float(total)
             if predator is not None:
                 mid = (start[0] + vs[a][0] * days_a, start[1] + vs[a][1] * days_a)
-                exposed = _exposure(start, vs[a], days_a, predator)
+                exposed = first_leg.get((a, days_a))
+                if exposed is None:
+                    exposed = _exposure(start, vs[a], days_a, predator)
+                    first_leg[a, days_a] = exposed
                 exposed += _exposure(mid, vs[b], days_b, predator)
                 cost += PREDATOR_DAY_COST * exposed
             if cost < best_cost:
@@ -425,19 +726,52 @@ def hold_step(
     Moves into predator water are heavily penalised.
     """
 
-    def landing(start: Point, depth: int) -> Point:
-        return (start[0] + vs[depth][0], start[1] + vs[depth][1])
-
-    def cost(first: int, second: int) -> float:
-        day_one = landing(position, first)
-        day_two = landing(day_one, second)
-        penalty = 1000.0 * (in_no_go(day_one, predator) + in_no_go(day_two, predator))
-        return dist(*day_two, *target) + 0.5 * dist(*day_one, *target) + penalty
-
-    best_first, _ = min(
-        ((a, b) for a in range(4) for b in range(4)), key=lambda pair: cost(*pair)
-    )
+    best_first, best_cost = 0, float("inf")
+    for first in range(4):
+        day_one = (position[0] + vs[first][0], position[1] + vs[first][1])
+        blocked_one = in_no_go(day_one, predator)
+        half_gap_one = 0.5 * dist(*day_one, *target)
+        for second in range(4):
+            day_two = (day_one[0] + vs[second][0], day_one[1] + vs[second][1])
+            penalty = 1000.0 * (blocked_one + in_no_go(day_two, predator))
+            cost = dist(*day_two, *target) + half_gap_one + penalty
+            if cost < best_cost:  # strict: ties keep the earliest pair
+                best_first, best_cost = first, cost
     return best_first
+
+
+@lru_cache(maxsize=4096)
+def best_spawn_point(
+    centre: Point,
+    feed_target: Point | None,
+    ring: float,
+    rotation: float,
+    currents: tuple[Vector, ...],
+    predator: Point | None,
+) -> Point:
+    """The safe point on a ring in the breeding zone closest to feeding by route.
+
+    Pure in its arguments, so the many jellyfish that share an estimate (and
+    the small-memory layouts, which recompute it daily) reuse one answer.
+    """
+    best_point, best_days = None, float("inf")
+    for k in range(SPAWN_CANDIDATES):
+        angle = radians(k * 360 / SPAWN_CANDIDATES + rotation)
+        candidate = (
+            (centre[0] + cos(angle) * ring) % OCEAN_SIZE,
+            (centre[1] + sin(angle) * ring) % OCEAN_SIZE,
+        )
+        if in_no_go(candidate, predator):
+            continue
+        days = 0.0
+        if feed_target is not None:
+            route = plan_route(candidate, feed_target, currents, predator)
+            days = route[4] if route else float("inf")
+        if days < best_days:
+            best_point, best_days = candidate, days
+    if best_point is None:
+        best_point = safe_point(centre, predator)
+    return best_point
 
 
 # =========================================================================
@@ -463,6 +797,11 @@ ARRIVE_KM = 40.0
 # whole-day rounding makes short two-leg routes loop around the torus.
 GREEDY_RANGE_KM = 120.0
 EXPLORE_ARRIVE_KM = 60.0
+INSIDE_TRIP_DAYS = 15  # already in the zone: do not travel farther than this
+ESCAPE_KEEP_RATIO = (
+    1.5  # keep the plan unless leaving the predator zone is this much faster
+)
+ESCAPE_KEEP_DAYS = 2.0  # ... and by more than this many days
 MAX_SWEEP_OFFSET = 170.0
 FEED_MID_DAY = SUMMER_START + SUMMER_DAYS / 2
 
@@ -481,14 +820,18 @@ MUTATION_RATE = 0.2
 class Player2(Player):
     """Learn currents, map the zones in 31 bytes, then feed and breed."""
 
+    def __init__(self, memory_size: int, lifetime_days: int, rng: random.Random):
+        super().__init__(memory_size, lifetime_days, rng)
+        self.layout = layout_for(memory_size)  # fixed for the run, not per jellyfish
+
     def act(self, snapshot: JellyfishSnapshot) -> Action:
         s = snapshot
-        if self.memory_size < REQUIRED_BYTES:
+        if self.layout is None:
             return navigate(self.rng, s)
 
-        state = JellyState.load(s.memory)
+        state = JellyState.load(s.memory, self.layout)
         is_founder = s.birth_year == 1 and s.birth_day_of_year == 1
-        if not state["initialised"]:
+        if not state.initialised():
             self._initialise(state)
 
         position = self._update_position(state, s, is_founder)
@@ -500,10 +843,45 @@ class Player2(Player):
             state["leg_a_days"] = state["leg_b_days"] = 0
 
         depth, reproduce = self._decide(state, position, s)
+        if s.in_predator_zone:
+            depth = self._escape_depth(state, position, depth)
         if depth != s.depth:  # a chord is only valid along one straight leg
             state["chord_zone"] = 0
         state.save(s.memory)
         return Action(Depth(depth), reproduce=reproduce)
+
+    @staticmethod
+    def _escape_depth(
+        state: JellyState, position: tuple[float, float], planned: int
+    ) -> int:
+        """Inside the predator zone every day costs 5%: leave by the fastest way.
+
+        Picks the current whose straight drift leaves the estimated zone
+        soonest (or, if the estimate says we are already outside, moves
+        furthest from it), whatever the route plan wanted.
+        """
+        if not state["pred_seen"] or not state.all_headings_known():
+            return planned
+        centre = state.point("pred")
+        qx, qy = delta(centre[0], position[0]), delta(centre[1], position[1])
+        outside = qx * qx + qy * qy - ZONE_RADIUS**2
+        best, best_cost = planned, float("inf")
+        planned_cost = float("inf")
+        for depth in range(4):
+            vx, vy = velocity(state.heading(depth), SPEEDS[depth])
+            speed2 = vx * vx + vy * vy
+            along = qx * vx + qy * vy
+            if outside > 0:
+                cost = -along / speed2**0.5  # estimate says we are out: back away
+            else:
+                cost = (-along + (along * along - speed2 * outside) ** 0.5) / speed2
+            if depth == planned:
+                planned_cost = cost
+            if cost < best_cost - 1e-9:
+                best, best_cost = depth, cost
+        if planned_cost <= best_cost * ESCAPE_KEEP_RATIO + ESCAPE_KEEP_DAYS:
+            return planned  # the plan already leaves about as fast
+        return best
 
     # ----------------------------------------------------------- lifecycle
     def _initialise(self, state: JellyState) -> None:
@@ -514,7 +892,8 @@ class Player2(Player):
         state.set_point("breed", 0.0, 0.0)
         state.set_point("breed_inside", 0.0, 0.0)
         for gene in GENE_FIELDS:
-            state[gene] = self.rng.randrange(1 << FIELD_BITS[gene])
+            if state.stores(gene):
+                state[gene] = self.rng.randrange(1 << state.layout.widths[gene])
 
     def _on_birth(self, state: JellyState) -> None:
         """Newborn: drop the parent's route, then mutate the inherited genes."""
@@ -523,8 +902,8 @@ class Player2(Player):
         state["spawn_valid"] = 0
         state["chord_zone"] = 0
         for gene in GENE_FIELDS:
-            if self.rng.random() < MUTATION_RATE:
-                flipped_bit = 1 << self.rng.randrange(FIELD_BITS[gene])
+            if state.stores(gene) and self.rng.random() < MUTATION_RATE:
+                flipped_bit = 1 << self.rng.randrange(state.layout.widths[gene])
                 state[gene] = state[gene] ^ flipped_bit
 
     def _update_position(
@@ -536,16 +915,19 @@ class Player2(Player):
             self._on_birth(state)  # born yesterday: it did not drift
         elif s.age_days > 0:
             x, y = (x + s.velocity[0]) % OCEAN_SIZE, (y + s.velocity[1]) % OCEAN_SIZE
-            state.set_position(x, y)
+            state.set_position(x, y, self.rng)
         return x, y
 
     # ------------------------------------------------------------- sensing
     def _observe_zones(
         self, state: JellyState, position: tuple[float, float], s: JellyfishSnapshot
     ) -> None:
-        self._observe_chord(state, "feed", s.in_feeding_zone, position, s.velocity)
-        self._observe_chord(state, "breed", s.in_breeding_zone, position, s.velocity)
-        self._observe_chord(state, "pred", s.in_predator_zone, position, s.velocity)
+        if state.stores("chord_zone"):
+            self._observe_chord(state, "feed", s.in_feeding_zone, position, s.velocity)
+            self._observe_chord(
+                state, "breed", s.in_breeding_zone, position, s.velocity
+            )
+            self._observe_chord(state, "pred", s.in_predator_zone, position, s.velocity)
         readings = (
             ("feed", s.in_feeding_zone, True),
             ("breed", s.in_breeding_zone, True),
@@ -555,7 +937,9 @@ class Player2(Player):
             seen = bool(state[f"{zone}_seen"])
             estimate = state.point(zone) if seen else None
             inside_point = (
-                state.point(f"{zone}_inside") if seen and keeps_inside_point else None
+                state.point(f"{zone}_inside")
+                if seen and keeps_inside_point and state.stores(f"{zone}_inside_x")
+                else None
             )
             updated = update_zone_estimate(
                 estimate, position, inside, s.velocity, inside_point
@@ -635,7 +1019,13 @@ class Player2(Player):
         if state["feed_seen"]:
             anchor = self._feeding_anchor(state, s, headings, predator)
             return self._navigate(
-                state, position, anchor, GOAL_FEED, currents, predator
+                state,
+                position,
+                anchor,
+                GOAL_FEED,
+                currents,
+                predator,
+                s.in_feeding_zone,
             ), True
         return self._explore(state, position, currents, predator), True
 
@@ -671,13 +1061,27 @@ class Player2(Player):
                 else position
             )
             return self._navigate(
-                state, position, wait_here, GOAL_WAIT, currents, predator
+                state,
+                position,
+                wait_here,
+                GOAL_WAIT,
+                currents,
+                predator,
+                s.in_feeding_zone,
             ), True
 
         # Spend capacity at the chosen spot; after a grace period, anywhere
         # inside the zone, so no capacity is wasted.
         reproduce = at_spawn or s.day_of_year >= WINTER_START + SPAWN_GRACE_DAYS
-        depth = self._navigate(state, position, spawn, GOAL_BREED, currents, predator)
+        depth = self._navigate(
+            state,
+            position,
+            spawn,
+            GOAL_BREED,
+            currents,
+            predator,
+            s.in_breeding_zone,
+        )
         return depth, reproduce
 
     # ------------------------------------------------------------- targets
@@ -723,32 +1127,15 @@ class Player2(Player):
         predator: tuple[float, float] | None,
     ) -> None:
         """Pick the safe breeding spot with the shortest route to feeding."""
-        centre_x, centre_y = state.point("breed")
         feed_target = (
             safe_point(state.point("feed"), predator) if state["feed_seen"] else None
         )
         ring = SPAWN_RADIUS_FRACTIONS[state["gene_spawn_radius"]] * ZONE_RADIUS
         rotation = (state["gene_spawn_dir"] - 4) * SPAWN_ROTATION_STEP
-
-        best_point, best_days = None, float("inf")
-        for k in range(SPAWN_CANDIDATES):
-            angle = radians(k * 360 / SPAWN_CANDIDATES + rotation)
-            candidate = (
-                (centre_x + cos(angle) * ring) % OCEAN_SIZE,
-                (centre_y + sin(angle) * ring) % OCEAN_SIZE,
-            )
-            if in_no_go(candidate, predator):
-                continue
-            days = 0.0
-            if feed_target is not None:
-                route = plan_route(candidate, feed_target, currents, predator)
-                days = route[4] if route else float("inf")
-            if days < best_days:
-                best_point, best_days = candidate, days
-        if best_point is None:
-            best_point = safe_point((centre_x, centre_y), predator)
-
-        state.set_point("spawn", *best_point)
+        spawn = best_spawn_point(
+            state.point("breed"), feed_target, ring, rotation, tuple(currents), predator
+        )
+        state.set_point("spawn", *spawn)
         state["spawn_valid"] = 1
 
     @staticmethod
@@ -784,6 +1171,10 @@ class Player2(Player):
         Every 200 km disc contains a waypoint of the 4x4 lattice, so the
         tour is guaranteed to find the feeding zone.
         """
+        if is_collinear(currents):  # only one line can be travelled: ride it
+            return max(range(4), key=lambda d: hypot(*currents[d]))
+        if not state.stores("explore_visited"):
+            return self._explore_in_order(state, position, currents, predator)
         waypoint_count = LATTICE_SIDE * LATTICE_SIDE
         visited = state["explore_visited"]
         for index in range(waypoint_count):
@@ -811,6 +1202,32 @@ class Player2(Player):
         target = self._waypoint(best_index)
         return self._navigate(state, position, target, GOAL_EXPLORE, currents, predator)
 
+    def _explore_in_order(
+        self,
+        state: JellyState,
+        position: tuple[float, float],
+        currents: list[tuple[float, float]],
+        predator: tuple[float, float] | None,
+    ) -> int:
+        """Tour the lattice in snake order, remembering only the next waypoint.
+
+        The founder starts on waypoint 0, and consecutive waypoints are
+        neighbours, so the tour is nearly as short as visiting the nearest
+        unvisited one.
+        """
+        index = state["explore_next"]
+        if dist(*position, *self._waypoint(index)) <= EXPLORE_ARRIVE_KM:
+            index = (index + 1) % (LATTICE_SIDE * LATTICE_SIDE)
+            state["explore_next"] = index
+            state["leg_a_days"] = state["leg_b_days"] = 0
+        legs_left = state["leg_a_days"] or state["leg_b_days"]
+        if state["goal"] == GOAL_EXPLORE and legs_left:
+            return self._navigate(
+                state, position, position, GOAL_EXPLORE, currents, predator
+            )
+        target = self._waypoint(index)
+        return self._navigate(state, position, target, GOAL_EXPLORE, currents, predator)
+
     @staticmethod
     def _waypoint(index: int) -> tuple[float, float]:
         """Snake order across the lattice so consecutive waypoints are neighbours."""
@@ -828,8 +1245,14 @@ class Player2(Player):
         goal: int,
         currents: list[tuple[float, float]],
         predator: tuple[float, float] | None,
+        inside: bool = False,
     ) -> int:
-        """Follow the stored two-leg route, or plan a new one, or hold."""
+        """Follow the stored two-leg route, or plan a new one, or hold.
+
+        `inside` says we are already in the zone being aimed at: a long trip
+        to its centre is then pointless (and, with unmixable currents, would
+        be a whole lap), so hold instead.
+        """
         if state["goal"] != goal:
             state["goal"] = goal
             state["leg_a_days"] = state["leg_b_days"] = 0
@@ -838,7 +1261,7 @@ class Player2(Player):
             if dist(*position, *target) <= GREEDY_RANGE_KM:
                 return hold_step(position, target, currents, predator)
             route = plan_route(position, target, currents, predator)
-            if route is None:
+            if route is None or (inside and route[4] > INSIDE_TRIP_DAYS):
                 return hold_step(position, target, currents, predator)
             depth_a, days_a, depth_b, days_b, _ = route
             state["leg_a_depth"], state["leg_a_days"] = depth_a, days_a
