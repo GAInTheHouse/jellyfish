@@ -219,3 +219,54 @@ Per seed (31 B vs baseline):
 - An 8-byte version (the default `-M`): 12-bit coordinates, no
   inside-points, and zone centres re-anchored on every visit.
 - Tune the mutation rate and gene ranges with `compare.py`.
+
+## Memory slabs
+
+Memory can be anything from 1 to 1024 bytes, so the player picks a strategy
+by memory size ("slab"). Each slab is the one that scored best in our tests
+for that range.
+
+| memory (bytes) | strategy |
+| -------------: | :------- |
+| 31 and up | full strategy above: learned map, two-current routes, genes |
+| 27-30 | same, without the "last inside" points |
+| 24-26 | also no stored spawn point or spawn genes (recomputed daily) |
+| 21-23 | also no chord tracking |
+| 19-20 | also lattice visited in order (4-bit index), no buffer gene |
+| 6-18 | dead reckoning with one feeding point (`low_memory.navigate`) |
+| 1-5 | portfolio of six 1-byte algorithms; lineages keep the one that works (`low_memory.one_byte`) |
+
+`layout_for(memory_size)` picks the richest layout that fits. A field a
+layout drops is not stored: it starts every day at its default. The decision
+logic is the same in every layout. Below `SLAB_MIN_BYTES` (19) the player
+hands over to `low_memory.py`: its simpler steering survives on more maps
+than our 8-18 byte layouts (which are still in `SLABS` but unused).
+
+### Robustness on unusual maps
+
+- **Currents on one line.** If all four currents are (nearly) parallel, no
+  two-current route exists. The planner then rides the line to the point
+  closest to the target (`_line_route`), and exploration just takes the
+  fastest current.
+- **Leaving the predator zone.** Inside predator water, if another current
+  gets out at least 1.5x and 2 days faster than the plan, take it
+  (`_escape_depth`).
+- **Already in the zone.** A jellyfish inside the zone it wants holds there
+  instead of planning a long trip to the estimated centre.
+
+### Results
+
+38 maps (class maps plus 20 generated ones: random, near-collinear
+currents, predator on the route / in a zone, zones 410-600 km apart, wrap
+edges), 3-year lifespan, 10 founders, 1100 days, cap 300, 2 seeds each:
+
+| memory | strategy | runs alive | mean final |
+| -----: | :------- | ---------: | ---------: |
+| 8-16 | old compact layouts | 52-55 / 76 | 138-163 |
+| 8-18 | `low_memory.navigate` (used) | 69 / 76 | 190 |
+| 19-30 | compact layouts (used) | 62-65 / 76 | 218-225 |
+
+At 31 bytes the population reaches the cap on about 30 of the 38 maps.
+Still hard: collinear currents that run through the predator
+(`classic_collinear`), a predator inside the feeding zone, and zones that
+currents barely reach.
