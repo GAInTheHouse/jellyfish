@@ -43,9 +43,12 @@ from core.snapshot import JellyfishSnapshot
 from players.group3.schedule import should_leave_for_breeding
 
 # Random oceans, seeds 1..10: Chart at 8 and 4 bytes, Route at 2, Sweep at 1.
-# Fixed maps, seeds 1..5, ten layouts. Alive map-seeds, out of 50:
+# Fixed maps, seeds 1..5. With slow_lane included, alive map-seeds out of 50:
 #   1 byte Sweep 25, 2 and 4 byte Stack 27, 8 and 16 byte Chart 37,
 #   1024 byte commute 40.
+# Main removed slow_lane. On the nine maps left the same policies score
+# 25, 27, 27, 32, 32, and 35 out of 45. That map was 0/5 below 8 bytes
+# and 5/5 at 8, 16, and 1024.
 # Stack is half Pace and half Atlas, because each one dies where the other
 # lives. 16 bytes runs the 8-byte chart: the 16-byte pack has no predator
 # center and survived fewer of these maps. Pace also replaces the commute
