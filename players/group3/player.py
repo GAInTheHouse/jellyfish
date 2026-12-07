@@ -8,9 +8,10 @@ here is a pure function of (snapshot, decoded memory).
 from __future__ import annotations
 
 import contextvars
+import os
 import random
 from dataclasses import dataclass
-from math import atan2, cos, hypot, pi, sin
+from math import hypot
 
 from core import constants
 from core.action import Action
@@ -38,6 +39,7 @@ from players.group3.schedule import (
     should_leave_for_feeding,
 )
 from players.group3.strategies import Strategies
+from players.group3.tiny import default_policy
 
 # Loitering jellyfish head back to their anchor beyond this distance.
 MAXIMUM_DISTANCE_FROM_ANCHOR_KM = 100.0
@@ -64,6 +66,8 @@ class _ActContext:
     strategies: Strategies
     memory_size: int
     rng: random.Random
+    # 8-byte chart tweak: the anchor bits hold the predator center.
+    chart_predator: bool = False
 
 
 _ACT: contextvars.ContextVar[_ActContext] = contextvars.ContextVar("group3_act")
@@ -73,26 +77,65 @@ def _ctx() -> _ActContext:
     return _ACT.get()
 
 
+def _resolve_tiny_policy(explicit: str | None, memory_size: int) -> str:
+    """Chart, route, or sweep. Unset follows the bake-off winners."""
+    if explicit is None:
+        explicit = os.environ.get("GROUP3_TINY")
+    if explicit is None or explicit.strip().lower() in ("", "auto"):
+        return default_policy(memory_size)
+    name = explicit.strip().lower()
+    if name not in ("chart", "route", "sweep", "pace", "atlas", "commute"):
+        raise ValueError(f"unknown tiny policy {name!r}")
+    return name
+
+
 class Player3(Player):
     """Group 3's jellyfish policy (stateless: memory is `snapshot.memory`)."""
 
-    def __init__(self, memory_size, lifetime_days, rng, strategies=None):
+    def __init__(
+        self,
+        memory_size,
+        lifetime_days,
+        rng,
+        strategies=None,
+        tiny_policy=None,
+        tiny_tweak=None,
+    ):
         super().__init__(memory_size, lifetime_days, rng)
         # None reads GROUP3_STRATEGIES. Unset is season, predator, sprint, rim, and park.
         self.strategies = Strategies.resolve(strategies)
+        self.tiny_policy = _resolve_tiny_policy(tiny_policy, memory_size)
+        if tiny_tweak is None:
+            tiny_tweak = os.environ.get("GROUP3_TINY_TWEAK") == "1"
+        self.tiny_tweak = bool(tiny_tweak)
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
-        if self.memory_size < required_memory_bytes(self.memory_size):
-            if self.memory_size >= 8:
-                return compact_action(snapshot)
-            return sensor_sweep_action(snapshot)
+        # Chart at 4 bytes and up, and the commute at 16 and up, use the mode
+        # machine. Pace, Atlas, Route, Sweep, and 1-byte Chart do not.
+        mode_machine = self.tiny_policy == "commute" or (
+            self.tiny_policy == "chart" and self.memory_size >= 4
+        )
+        if not mode_machine:
+            from players.group3.tiny import act as tiny_act
 
-        token = _ACT.set(_ActContext(self.strategies, self.memory_size, self.rng))
+            return tiny_act(
+                snapshot, self.rng, self.memory_size, self.tiny_policy, self.tiny_tweak
+            )
+        if self.memory_size < required_memory_bytes(self.memory_size):
+            # Not enough memory for this design: drift slowly, eat and breed.
+            return Action(FALLBACK_DEPTH)
+
+        chart_predator = self.tiny_tweak and self.memory_size < 16
+        token = _ACT.set(
+            _ActContext(self.strategies, self.memory_size, self.rng, chart_predator)
+        )
         try:
-            state = read_memory(snapshot.memory)
+            state = read_memory(snapshot.memory, chart_predator=chart_predator)
             update_knowledge(state, snapshot)
             chosen_depth = choose_depth(state, snapshot)
-            write_memory(snapshot.memory, state)
+            write_memory(
+                snapshot.memory, state, self.rng, chart_predator=chart_predator
+            )
         finally:
             _ACT.reset(token)
         # Eating / reproducing are no-ops outside the right zone and season.
@@ -108,94 +151,6 @@ def is_original_jellyfish(snapshot: JellyfishSnapshot) -> bool:
 def is_newborn_first_day(snapshot: JellyfishSnapshot) -> bool:
     """True on an offspring's first act(): it has not drifted yet."""
     return snapshot.age_days == 1 and not is_original_jellyfish(snapshot)
-
-
-def quantize_compact_coordinate(coordinate: float) -> int:
-    return round(coordinate * 256 / 1000) % 256
-
-
-def compact_action(snapshot: JellyfishSnapshot) -> Action:
-    """Track headings, position, and a feeding landmark in eight bytes."""
-    mem = snapshot.memory
-    flags = mem[7]
-    if snapshot.age_days < 4 and is_original_jellyfish(snapshot):
-        if snapshot.age_days:
-            mem[3] = (mem[3] + quantize_compact_coordinate(snapshot.velocity[0])) % 256
-            mem[4] = (mem[4] + quantize_compact_coordinate(snapshot.velocity[1])) % 256
-        packed = int.from_bytes(mem[:3], "little")
-        angle = atan2(snapshot.velocity[1], snapshot.velocity[0])
-        packed |= (round(64 * angle / (2 * pi)) % 64) << (6 * snapshot.depth)
-        mem[:3] = packed.to_bytes(3, "little")
-        if snapshot.age_days < 3:
-            return Action(Depth((snapshot.depth + 1) % 4))
-    elif not is_newborn_first_day(snapshot):
-        mem[3] = (mem[3] + quantize_compact_coordinate(snapshot.velocity[0])) % 256
-        mem[4] = (mem[4] + quantize_compact_coordinate(snapshot.velocity[1])) % 256
-
-    if snapshot.in_feeding_zone and not flags & 1:
-        vx, vy = snapshot.velocity
-        # Aim inward from the point where feeding was first sensed.
-        speed = max(1, (vx * vx + vy * vy) ** 0.5)
-        mem[5] = (mem[3] + quantize_compact_coordinate(85 * vx / speed)) % 256
-        mem[6] = (mem[4] + quantize_compact_coordinate(85 * vy / speed)) % 256
-        flags |= 1
-        mem[7] = flags
-
-    packed = int.from_bytes(mem[:3], "little")
-    velocities = []
-    for depth in Depth:
-        angle = ((packed >> (6 * depth)) & 63) * 2 * pi / 64
-        velocities.append((depth.speed * cos(angle), depth.speed * sin(angle)))
-    if snapshot.in_predator_zone:
-        return Action(Depth.SURFACE)
-    if not flags & 1:
-        plan = navigation.plan_comb(velocities)
-        day = snapshot.age_days % sum(plan)
-        for depth, length in enumerate(plan):
-            if day < length:
-                return Action(Depth(depth))
-            day -= length
-
-    breeding = snapshot.day_of_year >= 215 and (
-        snapshot.day_of_year <= 270 or snapshot.reproduction_capacity > 0
-    )
-    # Use a verified feeding location when the original estimated inset
-    # has drifted outside the disk.
-    if snapshot.in_feeding_zone and not breeding:
-        error = navigation.torus_distance(
-            (mem[3] * 1000 / 256, mem[4] * 1000 / 256),
-            (mem[5] * 1000 / 256, mem[6] * 1000 / 256),
-        )
-        if error > 140:
-            mem[5], mem[6] = mem[3], mem[4]
-    target = (0, 0) if breeding else (mem[5], mem[6])
-    displacement = navigation.wrap_point(
-        ((target[0] - mem[3]) * 1000 / 256, (target[1] - mem[4]) * 1000 / 256)
-    )
-    # Replan a route on the torus, using slow local holding near its endpoint.
-    if navigation.torus_distance(displacement, (0, 0)) <= 40:
-        nearest_depth = min(
-            Depth, key=lambda depth: navigation.torus_distance(velocities[depth], displacement)
-        )
-        return Action(nearest_depth)
-    plan = navigation.plan_travel(displacement, velocities)
-    if plan:
-        for depth, days in enumerate(plan):
-            if days:
-                return Action(Depth(depth))
-    return Action(Depth.SURFACE)
-
-
-def sensor_sweep_action(snapshot: JellyfishSnapshot) -> Action:
-    """Use seasonal search and zone feedback without a stored map."""
-    if snapshot.in_predator_zone:
-        return Action(Depth.SURFACE)
-    if snapshot.day_of_year < 215 and snapshot.in_feeding_zone:
-        return Action(Depth.DEEP)
-    if snapshot.day_of_year >= 215 and snapshot.in_breeding_zone:
-        return Action(Depth.DEEP)
-    sweep, day = divmod(snapshot.age_days, 43)
-    return Action(Depth.SURFACE if day < 25 else Depth(1 + sweep % 3))
 
 
 def sensed_zone_membership(snapshot: JellyfishSnapshot) -> dict[ZoneIndex, bool]:
@@ -246,6 +201,16 @@ def initialize_newborn(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> N
     clear_plan(state)
     state.lifetime_eat_days = 0
     state.summer_feed_days = 0
+    # Tiny Chart keeps breeding at the birth origin. Rebase the inherited map
+    # into that frame. Larger layouts stay in the ancestor's frame.
+    if _ctx().memory_size < 16:
+        if state.feeding_entry_point_known:
+            state.feeding_entry_point = navigation.wrap_point(
+                navigation.torus_displacement(state.position, state.feeding_entry_point)
+            )
+        state.position = START_POSITION
+        for zone in state.zones:
+            zone.center_known = False
     remember_zone_membership(state, snapshot)
 
 
@@ -270,6 +235,9 @@ def record_feeding_entry_point(
     state: JellyfishMemory, snapshot: JellyfishSnapshot
 ) -> None:
     """Remember the first spot known to be inside the feeding zone."""
+    # 4-byte Chart has no anchor bits. The predator tweak spends them too.
+    if _ctx().memory_size < 8 or _ctx().chart_predator:
+        return
     if snapshot.in_feeding_zone and not state.feeding_entry_point_known:
         state.feeding_entry_point_known = True
         state.feeding_entry_point = state.position
@@ -291,6 +259,12 @@ def record_zone_border_crossings(
     state: JellyfishMemory, snapshot: JellyfishSnapshot
 ) -> None:
     """Detect entering / exiting each zone and try to pin down its center."""
+    # Below 16 bytes a border sample does not fit, so the center would be
+    # forgotten tomorrow. Keep yesterday's membership and skip the solve.
+    if _ctx().memory_size < 16:
+        for zone_index, is_inside in sensed_zone_membership(snapshot).items():
+            state.zones[zone_index].was_inside_yesterday = is_inside
+        return
     for zone_index, is_inside in sensed_zone_membership(snapshot).items():
         zone = state.zones[zone_index]
         crossed = is_inside != zone.was_inside_yesterday
@@ -466,15 +440,36 @@ def follow_plan(state: JellyfishMemory) -> Depth:
     return Depth(depth_index)
 
 
+# Tiny Chart replans every day for every jellyfish. Plans depend only on the
+# displacement and the headings, so a 1 km grid keeps that work from repeating.
+_TRAVEL_PLAN_CACHE: dict[tuple, navigation.MovementPlan | None] = {}
+
+
 def plan_travel_to(state: JellyfishMemory, destination: Point):
     """Travel plan from the current position, or None if nothing gets there.
 
     Routes through the predator zone are avoided when its center is known.
     """
     displacement = navigation.torus_displacement(state.position, destination)
-    return navigation.plan_travel(
-        displacement, current_velocities(state), predator_center_offset(state)
+    velocities = current_velocities(state)
+    predator = predator_center_offset(state)
+    predator_key = (
+        None if predator is None else (round(predator[0]), round(predator[1]))
     )
+    key = (
+        round(displacement[0]),
+        round(displacement[1]),
+        tuple(state.current_heading_steps),
+        predator_key,
+    )
+    if key in _TRAVEL_PLAN_CACHE:
+        return _TRAVEL_PLAN_CACHE[key]
+    # Plan the rounded inputs so the cache is a pure function of the key.
+    plan = navigation.plan_travel(key[:2], velocities, key[3])
+    if len(_TRAVEL_PLAN_CACHE) > 50000:
+        _TRAVEL_PLAN_CACHE.clear()
+    _TRAVEL_PLAN_CACHE[key] = plan
+    return plan
 
 
 def predator_center_offset(state: JellyfishMemory) -> Point | None:
@@ -757,6 +752,22 @@ def _install_station_plan(
 
 
 def choose_depth(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> Depth:
+    # 8- and 4-byte Chart do not store the plan cursor. Age is a shared clock,
+    # so a repeating comb or loiter still advances.
+    if _ctx().memory_size < 16:
+        state.current_day_in_plan = snapshot.age_days
+    # Parallel currents cannot loiter or form a two-leg commute. Pace uses
+    # depth only as a speed. Search and the predator sprint still run, so a
+    # one-way comb can reach the zone before the camp takes over.
+    from players.group3.tiny import headings_parallel, pace_depth
+
+    if state.mode in (
+        Mode.AT_FEEDING,
+        Mode.AT_BREEDING,
+        Mode.TRAVEL_TO_FEEDING,
+        Mode.TRAVEL_TO_BREEDING,
+    ) and headings_parallel(state.current_heading_steps, state.current_heading_known):
+        return pace_depth(snapshot)
     if not stores_movement_plan(_ctx().memory_size):
         rebuild_unpersisted_plan(state, snapshot)
     sprinting = sprint_depth(state, snapshot)
@@ -817,6 +828,50 @@ def handle_comb_search(
     return follow_plan(state)
 
 
+def remaining_travel_plan(state: JellyfishMemory) -> navigation.MovementPlan:
+    """Remove the elapsed prefix from a plan whose legs run in depth order."""
+    elapsed = state.current_day_in_plan
+    remaining = []
+    for days in state.plan_days_per_depth:
+        remaining.append(max(0, days - elapsed))
+        elapsed = max(0, elapsed - days)
+    return remaining
+
+
+def replan_predator_crossing(
+    state: JellyfishMemory, snapshot: JellyfishSnapshot, target_zone: ZoneIndex
+) -> None:
+    predator = predator_center_offset(state)
+    if predator is None or state.plan_repeats or is_plan_finished(state):
+        return
+    remaining = remaining_travel_plan(state)
+    velocities = current_velocities(state)
+    exposure = navigation.count_days_in_zone(remaining, velocities, predator)
+    if exposure == 0:
+        return
+    destination = zone_anchor(state, target_zone)
+    if destination is None:
+        return
+    plan = plan_travel_to(state, destination)
+    if plan is None or navigation.plan_total_days(plan) == 0:
+        return
+    if navigation.count_days_in_zone(plan, velocities, predator) >= exposure:
+        return
+    arrival = safe_arrival_days(state, plan, target_zone)
+    if arrival <= safe_arrival_days(state, remaining, target_zone):
+        set_plan(state, plan, repeats=False)
+        return
+    if target_zone == ZoneIndex.BREEDING:
+        capacity = max(1, expected_reproduction_capacity(state, snapshot))
+        deadline = constants.DAYS_PER_YEAR - capacity + 1
+    else:
+        deadline = 2 * constants.DAYS_PER_SEASON
+        if snapshot.day_of_year > deadline:
+            deadline += constants.DAYS_PER_YEAR
+    if snapshot.day_of_year + arrival <= deadline:
+        set_plan(state, plan, repeats=False)
+
+
 def handle_travel(
     state: JellyfishMemory,
     snapshot: JellyfishSnapshot,
@@ -831,6 +886,9 @@ def handle_travel(
         state.mode = arrival_mode
         clear_plan(state)
         return None
+    if stores_movement_plan(_ctx().memory_size):
+        replan_predator_crossing(state, snapshot, target_zone)
+
     velocities = current_velocities(state)
     jog = rim_jog_depth(
         state, snapshot, velocities[navigation.depth_fastest(velocities)]
@@ -912,7 +970,8 @@ def rollout_depth(
                 safe_days += not risk and navigation.torus_distance(
                     (x, y), zone.center
                 ) <= navigation.ZONE_RADIUS
-            candidate = (-risk_days, safe_days, -navigation.torus_distance((x, y), anchor), first)
+            anchor_distance = navigation.torus_distance((x, y), anchor)
+            candidate = (-risk_days, safe_days, -anchor_distance, first)
             if best is None or candidate > best:
                 best = candidate
     if best[1] == 0:
@@ -1007,7 +1066,9 @@ def try_leaving_feeding_for_breeding(
         return False
     # With the season switch, schedule from the day the path enters the disk.
     # The center is farther along the same plan, and we stop at the rim.
-    if _ctx().strategies.season:
+    if _ctx().strategies.season and stores_movement_plan(_ctx().memory_size):
+        travel_days = safe_arrival_days(state, plan, ZoneIndex.BREEDING)
+    elif _ctx().strategies.season:
         displacement = navigation.torus_displacement(state.position, destination)
         # A known center is the middle of the disk. An interior point (the
         # ancestor's start) can sit a radius off-center, so the disk is wider.
@@ -1021,8 +1082,6 @@ def try_leaving_feeding_for_breeding(
         )
     else:
         travel_days = navigation.plan_total_days(plan)
-    if stores_movement_plan(_ctx().memory_size):
-        travel_days = safe_arrival_days(state, plan, ZoneIndex.BREEDING)
     if _ctx().strategies.season:
         if not should_leave_for_breeding(snapshot.day_of_year, travel_days, capacity):
             return False
@@ -1052,17 +1111,18 @@ def try_leaving_breeding_for_feeding(
     plan = plan_travel_to(state, destination)
     if plan is None:
         return False
-    displacement = navigation.torus_displacement(state.position, destination)
-    radius = (
-        navigation.ZONE_RADIUS
-        if state.zones[ZoneIndex.FEEDING].center_known
-        else 2 * navigation.ZONE_RADIUS
-    )
-    travel_days = navigation.days_until_within(
-        plan, current_velocities(state), displacement, radius
-    )
     if stores_movement_plan(_ctx().memory_size):
         travel_days = safe_arrival_days(state, plan, ZoneIndex.FEEDING)
+    else:
+        displacement = navigation.torus_displacement(state.position, destination)
+        radius = (
+            navigation.ZONE_RADIUS
+            if state.zones[ZoneIndex.FEEDING].center_known
+            else 2 * navigation.ZONE_RADIUS
+        )
+        travel_days = navigation.days_until_within(
+            plan, current_velocities(state), displacement, radius
+        )
     if not should_leave_for_feeding(snapshot.day_of_year, travel_days):
         return False
     begin_travel(state, Mode.TRAVEL_TO_FEEDING, plan)
@@ -1074,6 +1134,14 @@ def handle_at_feeding(
 ) -> Depth | None:
     """Wait for summer and feed; leave for the breeding zone once fed."""
     if try_leaving_feeding_for_breeding(state, snapshot):
+        return None
+    # 4-byte Chart cannot store the feeding anchor. Drifting out means search again.
+    if (
+        _ctx().memory_size < 16
+        and not snapshot.in_feeding_zone
+        and zone_anchor(state, ZoneIndex.FEEDING) is None
+    ):
+        begin_comb_search(state)
         return None
     return hold_station(state, snapshot, ZoneIndex.FEEDING)
 
