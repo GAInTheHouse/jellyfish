@@ -17,6 +17,7 @@ from players.group3.tiny import (
     PATIENCE_LIMIT,
     default_policy,
     heading_matches,
+    quadrant,
     sector_code,
     tiny_tier,
 )
@@ -51,12 +52,14 @@ def _act(memory_size: int, policy: str, **overrides):
 
 
 def test_shipped_policy_follows_the_bakeoff():
+    assert default_policy(1024) == "commute"
+    assert default_policy(16) == "commute"
     assert default_policy(15) == "chart"
     assert default_policy(8) == "chart"
-    assert default_policy(5) == "chart"
-    assert default_policy(4) == "chart"
-    assert default_policy(3) == "route"
-    assert default_policy(2) == "route"
+    assert default_policy(5) == "atlas"
+    assert default_policy(4) == "atlas"
+    assert default_policy(3) == "atlas"
+    assert default_policy(2) == "atlas"
     assert default_policy(1) == "sweep"
 
 
@@ -77,7 +80,8 @@ def test_sector_bins_are_twenty_four_degrees():
 
 def test_one_byte_chart_camps_in_food_and_flees_predators():
     action, snapshot = _act(1, "chart", in_feeding_zone=True, heading=90.0)
-    assert action.depth == Depth.DEEP
+    # Day 100 is not a probe day. A heading that matches the bearing stays put.
+    assert action.depth == Depth.SURFACE
     assert snapshot.memory[0] & 0x0F == sector_code(90)
     assert action.eat and action.reproduce
 
@@ -91,6 +95,164 @@ def test_one_byte_chart_camps_in_food_and_flees_predators():
     assert flee.depth == Depth.SURFACE
     # The sector learned on the way in is kept while sprinting back out.
     assert fleeing.memory[0] & 0x0F == sector_code(90)
+
+
+def test_one_byte_chart_cycles_until_it_learns_a_bearing():
+    action, snapshot = _act(1, "chart", memory=bytearray(1), day_of_year=2, year=2)
+    assert action.depth == Depth.SHALLOW
+    assert snapshot.memory[0] == 0
+
+
+def test_one_byte_chart_does_not_learn_inside_the_predator():
+    action, snapshot = _act(
+        1,
+        "chart",
+        memory=bytearray(1),
+        in_feeding_zone=True,
+        in_predator_zone=True,
+        heading=90.0,
+    )
+    assert action.depth == Depth.SURFACE
+    assert snapshot.memory[0] == 0
+
+
+def test_one_byte_chart_probes_deep_and_steps_off_when_it_misses():
+    memory = bytearray([sector_code(90)])
+    probe, _snapshot_after = _act(
+        1,
+        "chart",
+        memory=bytearray(memory),
+        in_feeding_zone=True,
+        day_of_year=90,
+        heading=90.0,
+        depth=Depth.SURFACE,
+    )
+    assert probe.depth == Depth.DEEP
+    step, _later = _act(
+        1,
+        "chart",
+        memory=bytearray(memory),
+        in_feeding_zone=True,
+        day_of_year=91,
+        heading=180.0,
+        depth=Depth.DEEP,
+    )
+    assert step.depth == Depth.SURFACE
+
+
+def test_one_byte_chart_stays_deep_when_the_probe_still_matches():
+    memory = bytearray([sector_code(135)])
+    action, _snapshot_after = _act(
+        1,
+        "chart",
+        memory=memory,
+        in_feeding_zone=True,
+        day_of_year=91,
+        heading=135.0,
+        depth=Depth.DEEP,
+    )
+    assert action.depth == Depth.DEEP
+
+
+def test_quadrants_are_the_four_compass_points():
+    assert quadrant(0) == 0
+    assert quadrant(90) == 1
+    assert quadrant(180) == 2
+    assert quadrant(270) == 3
+    assert quadrant(135) == 2
+
+
+def test_atlas_founder_records_the_depth_it_is_riding():
+    action, snapshot = _act(
+        2,
+        "atlas",
+        memory=bytearray(2),
+        day_of_year=1,
+        year=1,
+        season=Season.SPRING,
+        birth_day_of_year=1,
+        birth_year=1,
+        heading=135.0,
+        depth=Depth.SURFACE,
+    )
+    assert action.depth == Depth.SHALLOW
+    assert snapshot.memory[0] & 0x3 == quadrant(135)
+
+
+def test_atlas_paces_when_every_quadrant_matches():
+    code = quadrant(135)
+    packed = code | (code << 2) | (code << 4) | (code << 6)
+    camp, _snapshot_after = _act(
+        2,
+        "atlas",
+        memory=bytearray([packed, 0]),
+        in_feeding_zone=True,
+        heading=135.0,
+        year=2,
+    )
+    assert camp.depth == Depth.DEEP
+    transit, _outside = _act(
+        2,
+        "atlas",
+        memory=bytearray([packed, 0]),
+        heading=135.0,
+        year=2,
+    )
+    assert transit.depth == Depth.SURFACE
+
+
+def test_atlas_one_byte_is_the_chart_probe():
+    probe, _snapshot_after = _act(
+        1,
+        "atlas",
+        memory=bytearray([sector_code(90)]),
+        in_feeding_zone=True,
+        day_of_year=90,
+        heading=90.0,
+    )
+    assert probe.depth == Depth.DEEP
+
+
+def test_regression_maps_load():
+    from core.args import MapArgs
+    from players.group3.map_regression import map_paths
+
+    paths = map_paths()
+    names = {path.name for path in paths}
+    assert "classic_collinear.json" in names
+    assert "classic_collinear_disjoint.json" in names
+    assert "sheltered.json" in names
+    assert "heavy_overlap.json" in names
+    assert "opposed_currents.json" in names
+    assert "group7_birth_lanes.json" in names
+    assert "classic.json" in names
+    assert "top_right.json" in names
+    assert "wraparound.json" in names
+    assert "slow_lane.json" in names
+    assert len(paths) >= 10
+    for path in paths:
+        MapArgs.read(path)
+
+
+def test_parallel_commute_paces_instead_of_loitering():
+    from players.group3.navigation import heading_degrees_to_steps
+
+    steps = heading_degrees_to_steps(135.0)
+    state = JellyfishMemory(
+        is_initialized=True,
+        mode=Mode.AT_FEEDING,
+        current_heading_steps=[steps] * 4,
+        current_heading_known=[True] * 4,
+    )
+    raw = bytearray(1024)
+    write_memory(raw, state)
+    player = Player3(1024, 3 * 360, random.Random(0))
+    camp = player.act(
+        _snapshot(memory=raw, in_feeding_zone=True, heading=135.0, year=2)
+    )
+    assert camp.depth == Depth.DEEP
+    transit = player.act(_snapshot(memory=raw, heading=135.0, year=2))
+    assert transit.depth == Depth.SURFACE
 
 
 def test_one_byte_chart_steps_until_the_heading_matches():

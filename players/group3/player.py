@@ -84,7 +84,7 @@ def _resolve_tiny_policy(explicit: str | None, memory_size: int) -> str:
     if explicit is None or explicit.strip().lower() in ("", "auto"):
         return default_policy(memory_size)
     name = explicit.strip().lower()
-    if name not in ("chart", "route", "sweep"):
+    if name not in ("chart", "route", "sweep", "pace", "atlas", "commute"):
         raise ValueError(f"unknown tiny policy {name!r}")
     return name
 
@@ -110,11 +110,12 @@ class Player3(Player):
         self.tiny_tweak = bool(tiny_tweak)
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
-        # Below 16 bytes the geometric commute only fits at 4 and 8, and only
-        # for Chart. Route, Sweep, and the 1- and 2-byte bearings live in tiny.py.
-        if self.memory_size < 16 and not (
+        # Chart at 4 bytes and up, and the commute at 16 and up, use the mode
+        # machine. Pace, Atlas, Route, Sweep, and 1-byte Chart do not.
+        mode_machine = self.tiny_policy == "commute" or (
             self.tiny_policy == "chart" and self.memory_size >= 4
-        ):
+        )
+        if not mode_machine:
             from players.group3.tiny import act as tiny_act
 
             return tiny_act(
@@ -452,25 +453,23 @@ def plan_travel_to(state: JellyfishMemory, destination: Point):
     displacement = navigation.torus_displacement(state.position, destination)
     velocities = current_velocities(state)
     predator = predator_center_offset(state)
-    if _ctx().memory_size < 16:
-        predator_key = (
-            None if predator is None else (round(predator[0]), round(predator[1]))
-        )
-        key = (
-            round(displacement[0]),
-            round(displacement[1]),
-            tuple(state.current_heading_steps),
-            predator_key,
-        )
-        if key in _TRAVEL_PLAN_CACHE:
-            return _TRAVEL_PLAN_CACHE[key]
-        # Plan the rounded inputs so the cache is a pure function of the key.
-        plan = navigation.plan_travel(key[:2], velocities, key[3])
-        if len(_TRAVEL_PLAN_CACHE) > 50000:
-            _TRAVEL_PLAN_CACHE.clear()
-        _TRAVEL_PLAN_CACHE[key] = plan
-        return plan
-    return navigation.plan_travel(displacement, velocities, predator)
+    predator_key = (
+        None if predator is None else (round(predator[0]), round(predator[1]))
+    )
+    key = (
+        round(displacement[0]),
+        round(displacement[1]),
+        tuple(state.current_heading_steps),
+        predator_key,
+    )
+    if key in _TRAVEL_PLAN_CACHE:
+        return _TRAVEL_PLAN_CACHE[key]
+    # Plan the rounded inputs so the cache is a pure function of the key.
+    plan = navigation.plan_travel(key[:2], velocities, key[3])
+    if len(_TRAVEL_PLAN_CACHE) > 50000:
+        _TRAVEL_PLAN_CACHE.clear()
+    _TRAVEL_PLAN_CACHE[key] = plan
+    return plan
 
 
 def predator_center_offset(state: JellyfishMemory) -> Point | None:
@@ -757,6 +756,18 @@ def choose_depth(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> Depth:
     # so a repeating comb or loiter still advances.
     if _ctx().memory_size < 16:
         state.current_day_in_plan = snapshot.age_days
+    # Parallel currents cannot loiter or form a two-leg commute. Pace uses
+    # depth only as a speed. Search and the predator sprint still run, so a
+    # one-way comb can reach the zone before the camp takes over.
+    from players.group3.tiny import headings_parallel, pace_depth
+
+    if state.mode in (
+        Mode.AT_FEEDING,
+        Mode.AT_BREEDING,
+        Mode.TRAVEL_TO_FEEDING,
+        Mode.TRAVEL_TO_BREEDING,
+    ) and headings_parallel(state.current_heading_steps, state.current_heading_known):
+        return pace_depth(snapshot)
     if not stores_movement_plan(_ctx().memory_size):
         rebuild_unpersisted_plan(state, snapshot)
     sprinting = sprint_depth(state, snapshot)
