@@ -43,12 +43,16 @@ from core.snapshot import JellyfishSnapshot
 from players.group3.schedule import should_leave_for_breeding
 
 # Random oceans, seeds 1..10: Chart at 8 and 4 bytes, Route at 2, Sweep at 1.
-# Fixed maps, seeds 1..5, ten layouts: Sweep still wins at 1 byte and the
-# commute still wins at 8. Atlas wins at 2 and 4. Fewer extinct map-seeds
-# decides it. 16 bytes and 1024 bytes stay on the commute.
-TINY_WINNERS = {8: "chart", 4: "atlas", 2: "atlas", 1: "sweep"}
+# Fixed maps, seeds 1..5, ten layouts. Alive map-seeds, out of 50:
+#   1 byte Sweep 25, 2 and 4 byte Stack 27, 8 and 16 byte Chart 37,
+#   1024 byte commute 40.
+# Stack is half Pace and half Atlas, because each one dies where the other
+# lives. 16 bytes runs the 8-byte chart: the 16-byte pack has no predator
+# center and survived fewer of these maps. Pace also replaces the commute
+# when every heading agrees, or when the ocean is one pair of opposite lanes.
+TINY_WINNERS = {8: "chart", 4: "stack", 2: "stack", 1: "sweep"}
 
-POLICY_NAMES = ("chart", "route", "sweep", "pace", "atlas", "commute")
+POLICY_NAMES = ("chart", "route", "sweep", "pace", "atlas", "stack", "commute")
 SECTOR_COUNT = 15
 SECTOR_WIDTH = 360.0 / SECTOR_COUNT
 PROBE_PERIOD_DAYS = 30
@@ -76,8 +80,9 @@ def tiny_tier(memory_size: int) -> int:
 def default_policy(memory_size: int) -> str:
     """Policy the player runs when nobody names one.
 
-    16 bytes and up are the commute. On the fixed maps that still beat Pace
-    and Atlas, so the commute stays.
+    Below 16 bytes this is the tiny winner. 16 to 31 bytes are named the
+    commute but run the 8-byte chart, because the 16-byte pack has no predator
+    center. 32 bytes and up are the geometric commute.
     """
     if memory_size >= 16:
         return "commute"
@@ -94,6 +99,8 @@ def act(
     """One day of Chart (bearings), Route, or Sweep."""
     if policy == "pace":
         return Action(pace_depth(snapshot))
+    if policy == "stack":
+        return Action(_stack(snapshot, rng))
     if policy == "atlas":
         return Action(_atlas(snapshot))
     if policy == "chart":
@@ -199,13 +206,45 @@ def quadrants_agree(memory: bytearray) -> bool:
     return all(_quadrant_of(memory, depth) == first for depth in range(4))
 
 
+def _heading_codes(steps: list[int], known: list[bool]) -> list[int] | None:
+    if len(known) < 4 or not all(known[:4]):
+        return None
+    circle = 1 << 16
+    return [sector_code(step / circle * 360.0) for step in steps[:4]]
+
+
 def headings_parallel(steps: list[int], known: list[bool]) -> bool:
     """True when all four headings sit in one 24-degree Chart bin."""
-    if len(known) < 4 or not all(known[:4]):
+    codes = _heading_codes(steps, known)
+    return codes is not None and all(code == codes[0] for code in codes)
+
+
+def headings_opposite(steps: list[int], known: list[bool]) -> bool:
+    """True for two lanes about half a circle apart, as on the birth-lane map.
+
+    Two quadrants is too coarse: a random ocean can land in east and west
+    without being a pair of opposite currents. The 24-degree bins have to
+    agree within each lane, and the lanes have to face each other.
+    """
+    codes = _heading_codes(steps, known)
+    if codes is None:
         return False
-    circle = 1 << 16
-    codes = [sector_code(step / circle * 360.0) for step in steps[:4]]
-    return all(code == codes[0] for code in codes)
+    lanes = sorted(set(codes))
+    if len(lanes) != 2:
+        return False
+    span = min(
+        (lanes[1] - lanes[0]) % SECTOR_COUNT, (lanes[0] - lanes[1]) % SECTOR_COUNT
+    )
+    return span >= 6
+
+
+def quadrants_opposite(memory: bytearray) -> bool:
+    """The atlas version of two opposite lanes, at quadrant resolution."""
+    lanes = {_quadrant_of(memory, depth) for depth in range(4)}
+    if len(lanes) != 2:
+        return False
+    first, second = lanes
+    return abs(first - second) == 2
 
 
 # ----------------------------------------------------------------------- chart
@@ -318,9 +357,39 @@ def _atlas(snapshot: JellyfishSnapshot) -> Depth:
         _put_quadrant(memory, int(snapshot.depth), quadrant(snapshot.heading))
         if snapshot.age_days < 3:
             return Depth(snapshot.age_days + 1)
-    if quadrants_agree(memory):
+    if quadrants_agree(memory) or quadrants_opposite(memory):
         return pace_depth(snapshot)
     return _atlas_seek(snapshot, memory)
+
+
+_PACE_SCHOOL = 0xFF
+
+
+def _stack(snapshot: JellyfishSnapshot, rng: random.Random) -> Depth:
+    """Half the founders pace, half run Atlas. Offspring inherit the choice.
+
+    Pace is the only policy that lives through the predator overlap, and it
+    dies on sheltered water where Atlas lives. One school cannot be both, but
+    the two lineages do not need the same memory. A pace jellyfish is marked
+    by an empty quadrant byte and ``0xFF`` in the bearing byte. Atlas writes a
+    real quadrant on day one, so the mark stays unique.
+    """
+    memory = snapshot.memory
+    if len(memory) < 2:
+        return _chart_bearing(snapshot, False)
+    if memory[0] == 0 and memory[1] == _PACE_SCHOOL:
+        return pace_depth(snapshot)
+    founder = (
+        snapshot.age_days == 0
+        and snapshot.birth_year == 1
+        and snapshot.birth_day_of_year == 1
+        and memory[0] == 0
+        and memory[1] == 0
+    )
+    if founder and rng.randrange(2) == 0:
+        memory[1] = _PACE_SCHOOL
+        return pace_depth(snapshot)
+    return _atlas(snapshot)
 
 
 # ----------------------------------------------------------------------- route

@@ -84,7 +84,7 @@ def _resolve_tiny_policy(explicit: str | None, memory_size: int) -> str:
     if explicit is None or explicit.strip().lower() in ("", "auto"):
         return default_policy(memory_size)
     name = explicit.strip().lower()
-    if name not in ("chart", "route", "sweep", "pace", "atlas", "commute"):
+    if name not in ("chart", "route", "sweep", "pace", "atlas", "stack", "commute"):
         raise ValueError(f"unknown tiny policy {name!r}")
     return name
 
@@ -111,7 +111,7 @@ class Player3(Player):
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
         # Chart at 4 bytes and up, and the commute at 16 and up, use the mode
-        # machine. Pace, Atlas, Route, Sweep, and 1-byte Chart do not.
+        # machine. Pace, Atlas, Route, Sweep, Stack, and 1-byte Chart do not.
         mode_machine = self.tiny_policy == "commute" or (
             self.tiny_policy == "chart" and self.memory_size >= 4
         )
@@ -121,20 +121,37 @@ class Player3(Player):
             return tiny_act(
                 snapshot, self.rng, self.memory_size, self.tiny_policy, self.tiny_tweak
             )
-        if self.memory_size < required_memory_bytes(self.memory_size):
+        return self._machine(snapshot, self.memory_size)
+
+    def _machine(self, snapshot: JellyfishSnapshot, memory_size: int) -> Action:
+        if memory_size < required_memory_bytes(memory_size):
             # Not enough memory for this design: drift slowly, eat and breed.
             return Action(FALLBACK_DEPTH)
 
-        chart_predator = self.tiny_tweak and self.memory_size < 16
+        # The 16-byte pack has no predator center. On the fixed maps it survives
+        # fewer oceans than the 8-byte chart, and that chart fits in 16 bytes.
+        # Run it. The pace gates still catch one heading and a pair of lanes.
+        machine_size = memory_size
+        if self.tiny_policy == "commute" and 16 <= memory_size < 32:
+            machine_size = 8
+        chart_predator = self.tiny_tweak and machine_size < 16
         token = _ACT.set(
-            _ActContext(self.strategies, self.memory_size, self.rng, chart_predator)
+            _ActContext(self.strategies, machine_size, self.rng, chart_predator)
         )
         try:
-            state = read_memory(snapshot.memory, chart_predator=chart_predator)
+            state = read_memory(
+                snapshot.memory,
+                chart_predator=chart_predator,
+                memory_size=machine_size,
+            )
             update_knowledge(state, snapshot)
             chosen_depth = choose_depth(state, snapshot)
             write_memory(
-                snapshot.memory, state, self.rng, chart_predator=chart_predator
+                snapshot.memory,
+                state,
+                self.rng,
+                chart_predator=chart_predator,
+                memory_size=machine_size,
             )
         finally:
             _ACT.reset(token)
@@ -756,17 +773,14 @@ def choose_depth(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> Depth:
     # so a repeating comb or loiter still advances.
     if _ctx().memory_size < 16:
         state.current_day_in_plan = snapshot.age_days
-    # Parallel currents cannot loiter or form a two-leg commute. Pace uses
-    # depth only as a speed. Search and the predator sprint still run, so a
-    # one-way comb can reach the zone before the camp takes over.
-    from players.group3.tiny import headings_parallel, pace_depth
+    # One heading, or two opposite lanes, gives a loiter nothing to cancel.
+    # Pace from the search onward: a comb on those oceans is the same ray.
+    from players.group3.tiny import headings_opposite, headings_parallel, pace_depth
 
-    if state.mode in (
-        Mode.AT_FEEDING,
-        Mode.AT_BREEDING,
-        Mode.TRAVEL_TO_FEEDING,
-        Mode.TRAVEL_TO_BREEDING,
-    ) and headings_parallel(state.current_heading_steps, state.current_heading_known):
+    if headings_parallel(
+        state.current_heading_steps, state.current_heading_known
+    ) or headings_opposite(state.current_heading_steps, state.current_heading_known):
+        clear_plan(state)
         return pace_depth(snapshot)
     if not stores_movement_plan(_ctx().memory_size):
         rebuild_unpersisted_plan(state, snapshot)

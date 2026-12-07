@@ -56,10 +56,10 @@ def test_shipped_policy_follows_the_bakeoff():
     assert default_policy(16) == "commute"
     assert default_policy(15) == "chart"
     assert default_policy(8) == "chart"
-    assert default_policy(5) == "atlas"
-    assert default_policy(4) == "atlas"
-    assert default_policy(3) == "atlas"
-    assert default_policy(2) == "atlas"
+    assert default_policy(5) == "stack"
+    assert default_policy(4) == "stack"
+    assert default_policy(3) == "stack"
+    assert default_policy(2) == "stack"
     assert default_policy(1) == "sweep"
 
 
@@ -201,6 +201,58 @@ def test_atlas_paces_when_every_quadrant_matches():
     assert transit.depth == Depth.SURFACE
 
 
+def test_atlas_stays_on_the_current_that_matches_the_bearing():
+    # North, east, south, west. Camping deep here drifts out of sheltered water.
+    packed = 0 | (1 << 2) | (2 << 4) | (3 << 6)
+    camp, snapshot = _act(
+        2,
+        "atlas",
+        memory=bytearray([packed, 0]),
+        in_feeding_zone=True,
+        heading=90.0,
+        depth=Depth.SURFACE,
+        year=2,
+    )
+    assert camp.depth == Depth.SURFACE
+    assert snapshot.memory[1] & 0x0F == sector_code(90)
+
+
+def test_atlas_paces_a_pair_of_opposite_lanes():
+    east, west = quadrant(90), quadrant(270)
+    packed = east | (east << 2) | (west << 4) | (west << 6)
+    camp, _snapshot_after = _act(
+        2,
+        "atlas",
+        memory=bytearray([packed, 0]),
+        in_feeding_zone=True,
+        heading=90.0,
+        year=2,
+    )
+    assert camp.depth == Depth.DEEP
+    transit, _outside = _act(
+        2,
+        "atlas",
+        memory=bytearray([packed, 0]),
+        heading=90.0,
+        year=2,
+    )
+    assert transit.depth == Depth.SURFACE
+
+
+def test_opposite_lanes_are_two_bins_half_a_circle_apart():
+    from players.group3.navigation import heading_degrees_to_steps
+    from players.group3.tiny import headings_opposite
+
+    def steps(degrees):
+        return [heading_degrees_to_steps(degree) for degree in degrees]
+
+    known = [True, True, True, True]
+    assert headings_opposite(steps([90, 270, 90, 270]), known)
+    # East and west, but spread across more than one bin per lane.
+    assert not headings_opposite(steps([48.4, 305.1, 275.0, 91.8]), known)
+    assert not headings_opposite(steps([90, 270, 0, 180]), known)
+
+
 def test_atlas_one_byte_is_the_chart_probe():
     probe, _snapshot_after = _act(
         1,
@@ -213,7 +265,21 @@ def test_atlas_one_byte_is_the_chart_probe():
     assert probe.depth == Depth.DEEP
 
 
-def test_regression_maps_load():
+def test_sixteen_bytes_keeps_the_eight_byte_chart():
+    player = Player3(16, 3 * 360, random.Random(0))
+    memory = bytearray(16)
+    player.act(
+        _snapshot(
+            memory=memory,
+            day_of_year=1,
+            year=1,
+            season=Season.SPRING,
+            birth_day_of_year=1,
+            birth_year=1,
+        )
+    )
+    assert any(memory[:8])
+    assert memory[8:] == bytearray(8)
     from core.args import MapArgs
     from players.group3.map_regression import map_paths
 
