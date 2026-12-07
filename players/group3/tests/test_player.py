@@ -281,3 +281,34 @@ def test_flee_uses_the_reversed_entry_velocity():
         _ACT.reset(token)
     assert held == Depth.SURFACE
     assert state.current_day_in_plan == 0
+
+
+def test_sprint_crosses_a_one_way_predator_on_the_surface():
+    """Every current flows north, so the short geometric exit is impossible."""
+    from players.group3.memory import JellyfishMemory, Mode
+    from players.group3.player import _ACT, _ActContext, choose_depth
+    from players.group3.strategies import Strategies
+
+    headings = [round(heading / 360 * 65536) for heading in (0, 0, 0, 0)]
+    state = JellyfishMemory(
+        is_initialized=True,
+        mode=Mode.COMB_SEARCH,
+        plan_days_per_depth=[0, 0, 0, 25],
+        plan_repeats=True,
+        current_heading_known=[True, True, True, True],
+        current_heading_steps=headings,
+        position=(0.0, 150.0),
+    )
+    predator = state.zones[ZoneIndex.PREDATOR]
+    predator.center_known = True
+    predator.center = (0.0, 0.0)
+    snapshot = _snapshot(in_predator_zone=True, velocity=(0.0, -40.0), heading=0)
+    token = _ACT.set(
+        _ActContext(Strategies.resolve("predator,sprint"), 1024, random.Random(0))
+    )
+    try:
+        chosen = choose_depth(state, snapshot)
+    finally:
+        _ACT.reset(token)
+    assert chosen == Depth.SURFACE
+    assert state.plan_days_per_depth == [0, 0, 0, 0]

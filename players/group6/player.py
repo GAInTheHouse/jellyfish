@@ -8,6 +8,10 @@ from core.depth import Depth
 from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
+from players.group6.compact import MIN_MEMORY as _COMPACT_MIN_MEMORY
+from players.group6.compact import CompactBrain
+from players.group6.targets import MIN_MEMORY as _TARGETS_MIN_MEMORY
+from players.group6.targets import TargetsBrain
 
 _WORLD = 1000
 _ZONE_RADIUS = 200
@@ -72,6 +76,19 @@ class Player6(Player):
     memory is also the only persistent state used by this policy.
     """
 
+    # Which strategy to run:
+    #   "compact" (default) by memory size: 1-2 bytes the original random
+    #             walk, 3-7 bytes only the two targets (targets.py), 8+ bytes
+    #             the compact map (compact.py)
+    #   "auto"    as "compact", but the original strategy from 85 bytes up
+    #   "legacy"  the original strategy at every memory size
+    MODE = "compact"
+
+    def __init__(self, memory_size, lifetime_days, rng) -> None:
+        super().__init__(memory_size, lifetime_days, rng)
+        self.compact = CompactBrain(rng)
+        self.targets = TargetsBrain(rng)
+
     def act(self, snapshot: JellyfishSnapshot) -> Action:
         target_zone = (
             _FEEDING if snapshot.season in (Season.SPRING, Season.SUMMER) else _BREEDING
@@ -82,18 +99,51 @@ class Player6(Player):
             else snapshot.in_breeding_zone
         )
 
-        if len(snapshot.memory) < _PREVIOUS_ZONES + 1:
+        size = len(snapshot.memory)
+        new_strategy = self.MODE == "compact" or (
+            self.MODE == "auto" and size < _ZONE_MEMORY_SIZE
+        )
+        if new_strategy and size >= _COMPACT_MIN_MEMORY:
+            depth = self.compact.choose_depth(snapshot)
+        elif new_strategy and size >= _TARGETS_MIN_MEMORY:
+            depth = self.targets.choose_depth(snapshot)
+        elif size < _PREVIOUS_ZONES + 1:
             depth = self._small_memory_action(snapshot, in_target)
         else:
             depth = self._tracked_action(snapshot, target_zone, in_target)
 
         eat = snapshot.season == Season.SUMMER and snapshot.in_feeding_zone
-        reproduce = (
+        return Action(depth=depth, eat=eat, reproduce=self._reproduce(snapshot))
+
+    # With short lifetimes, breed as late as possible (see _reproduce).
+    BREED_LATE = True
+    BREED_SPARE_DAYS = 5
+
+    def _reproduce(self, snapshot: JellyfishSnapshot) -> bool:
+        """Whether to have an offspring today.
+
+        A jellyfish dies on its birthday, lifetime_days after birth. If a
+        child born today would die before next winter ends, its breeding
+        time next winter ends on its birthday, so a later birth gives it
+        more time. In that case wait until only enough days are left to use
+        up this winter's capacity (one birth a day), plus a few spare days.
+        Otherwise breed straight away.
+        """
+        capacity = snapshot.reproduction_capacity
+        if not (
             snapshot.season == Season.WINTER
             and snapshot.in_breeding_zone
-            and snapshot.reproduction_capacity > 0
-        )
-        return Action(depth=depth, eat=eat, reproduce=reproduce)
+            and capacity > 0
+        ):
+            return False
+        if not self.BREED_LATE:
+            return True
+        day = snapshot.day_of_year
+        if day + self.lifetime_days >= 721:
+            return True  # a child born today lives through all of next winter
+        last_day = min(360, day + self.lifetime_days - snapshot.age_days - 1)
+        days_left = last_day - day + 1  # including today
+        return days_left <= capacity + self.BREED_SPARE_DAYS
 
     def _small_memory_action(
         self, snapshot: JellyfishSnapshot, in_target: bool

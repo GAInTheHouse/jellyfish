@@ -33,7 +33,7 @@ DEFAULT_INITIAL_POPULATIONS = [10, 20, 40]
 DEFAULT_LIFETIMES_YEARS = [3.0, 4.0, 5.0]
 DEFAULT_DAYS = 3600
 DEFAULT_MEMORY_BYTES = 1024
-DEFAULT_STRATEGIES = "season+predator"
+DEFAULT_STRATEGIES = "season+predator+sprint+rim+park"
 
 
 @dataclass(frozen=True)

@@ -1,4 +1,4 @@
-from math import cos, sin, hypot, floor, tau
+from math import cos, floor, hypot, sin, tau
 
 from core.action import Action
 from core.constants import OCEAN_SIZE, ZONE_RADIUS
@@ -6,7 +6,6 @@ from core.depth import Depth
 from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
-
 
 _CELL = OCEAN_SIZE / 256
 _RADIUS = ZONE_RADIUS / _CELL
@@ -23,6 +22,10 @@ _SEARCH_DEPTHS = (
 )
 
 _SECTORS = 15
+
+# Values 1..3 identify the feeding entry depth. Higher values count retry days.
+_ENTRY_DEPTH_COUNT = len(_SEARCH_DEPTHS)
+_RETURN_DAYS = 5
 
 
 def _wrap(x):
@@ -60,32 +63,27 @@ def _forget_site(memory, offset):
 
 
 class Player4(Player):
-    """Eight-byte adaptive navigation strategy."""
+    """Navigate with the zone locations that fit in memory."""
 
     # -----------------------------------------------------
     # Current estimation
     # -----------------------------------------------------
 
-    def _observe_currents(self, s):
+    def _observe_currents(self, s, heading_bytes):
         """Store each current heading using four bits."""
 
-        sector = (round(s.heading * _SECTORS / 360) % _SECTORS) + 1
-
-        slot, half = divmod(int(s.depth), 2)
-        shift = half * 4
-
-        s.memory[slot] = (s.memory[slot] & ~(15 << shift)) | (sector << shift)
-
-        headings = (
-            s.memory[0] & 15,
-            s.memory[0] >> 4,
-            s.memory[1] & 15,
-            s.memory[1] >> 4,
-        )
+        stored_depths = _DEPTHS[: 2 * heading_bytes]
+        if s.depth in stored_depths:
+            sector = (round(s.heading * _SECTORS / 360) % _SECTORS) + 1
+            slot, half = divmod(int(s.depth), 2)
+            shift = half * 4
+            s.memory[slot] = (s.memory[slot] & ~(15 << shift)) | (sector << shift)
 
         currents = {}
 
-        for depth, heading in zip(_DEPTHS, headings):
+        for depth in stored_depths:
+            slot, half = divmod(int(depth), 2)
+            heading = (s.memory[slot] >> (4 * half)) & 15
             if heading == 0:
                 continue
 
@@ -137,7 +135,7 @@ class Player4(Player):
 
         return point
 
-    def _update_map(self, s, target):
+    def _update_map(self, s, target, food_offset):
         """Keep all zone locations relative to our position."""
 
         # Offspring inherit their parent's memory at the
@@ -155,11 +153,15 @@ class Player4(Player):
         step_x = floor(vx + self.rng.random())
         step_y = floor(vy + self.rng.random())
 
-        for offset, inside in (
+        for site, inside in (
             (_FOOD, s.in_feeding_zone),
             (_BREEDING, s.in_breeding_zone),
             (_PREDATOR, s.in_predator_zone),
         ):
+            offset = food_offset + site - _FOOD
+            if offset + 1 >= len(s.memory):
+                break
+
             old = _read_site(s.memory, offset)
 
             if old is None:
@@ -168,7 +170,7 @@ class Player4(Player):
 
                     # Initially estimate the center as being
                     # slightly ahead of the entry location.
-                    inset = (0.4 if offset == _PREDATOR else 0.25) * _RADIUS
+                    inset = (0.4 if site == _PREDATOR else 0.25) * _RADIUS
 
                     if speed > 0:
                         point = (
@@ -190,7 +192,7 @@ class Player4(Player):
 
             # Arrived at a remembered destination, but it
             # is not actually here. Rediscover it.
-            if not inside and offset == target and distance < 0.08 * _RADIUS:
+            if not inside and site == target and distance < 0.08 * _RADIUS:
                 _forget_site(s.memory, offset)
                 continue
 
@@ -198,7 +200,7 @@ class Player4(Player):
             # prefer that location over a questionable center.
             if (
                 inside
-                and offset != _PREDATOR
+                and site != _PREDATOR
                 and not s.in_predator_zone
                 and distance > 0.8 * _RADIUS
             ):
@@ -208,6 +210,46 @@ class Player4(Player):
             point = self._correct_site((x, y), inside, vx, vy)
 
             _write_site(s.memory, offset, point)
+
+    def _coarse_site(self, s, food, site):
+        """Store the offset from food to another zone in two four-bit coordinates."""
+        if food is None:
+            s.memory[-1] = 0
+            return None
+
+        packed = s.memory[-1]
+        point = None
+        if packed:
+            point = (
+                _wrap(food[0] + (packed >> 4) * 16),
+                _wrap(food[1] + (packed & 15) * 16),
+            )
+
+        if site == _BREEDING:
+            # Remember a safe spawning point when we visit one.
+            if not s.in_breeding_zone or s.in_predator_zone:
+                return point
+            if point is not None and hypot(*point) < 0.8 * _RADIUS:
+                return point
+            point = (0, 0)
+        else:
+            vx, vy = (v / _CELL for v in s.velocity)
+            if point is not None:
+                corrected = self._correct_site(point, s.in_predator_zone, vx, vy)
+                if corrected == point:
+                    return point
+                point = corrected
+            elif s.in_predator_zone:
+                speed = hypot(vx, vy)
+                inset = 0.4 * _RADIUS / speed if speed else 0
+                point = vx * inset, vy * inset
+            else:
+                return None
+
+        x = round((point[0] - food[0]) / 16) % 16
+        y = round((point[1] - food[1]) / 16) % 16
+        s.memory[-1] = (x << 4 | y) or 1
+        return point
 
     # -----------------------------------------------------
     # Predator avoidance
@@ -470,6 +512,46 @@ class Player4(Player):
 
         return s.depth
 
+    def _recover_food(self, s):
+        """Try to cross back into food after drifting out at deep depth."""
+        state = s.memory[0]
+        if s.in_feeding_zone:
+            if s.depth != Depth.DEEP:
+                # Remember the current that actually brought us across the boundary.
+                s.memory[0] = 1 + int(s.depth)
+            return Depth.DEEP
+
+        if 1 <= state <= _ENTRY_DEPTH_COUNT:
+            s.memory[0] = _ENTRY_DEPTH_COUNT + _RETURN_DAYS - 1
+            return Depth(state - 1)
+
+        if state > _ENTRY_DEPTH_COUNT:
+            s.memory[0] = 0 if state == _ENTRY_DEPTH_COUNT + 1 else state - 1
+            return s.depth
+
+        return self._simple(s, False)
+
+    def _drift_toward(self, s, goal, inside, currents):
+        if goal is None:
+            return self._simple(s, inside)
+        # Compare several days of drift. A fast current can reach food
+        # across the ocean boundary even when it initially moves away.
+        if inside and hypot(*goal) < 0.7 * _RADIUS:
+            return Depth.DEEP
+        horizons = (1, 4) if inside else (4, 12, 24, 40)
+        best = None
+        best_score = hypot(*goal)
+        for depth, (vx, vy) in currents.items():
+            for days in horizons:
+                distance = _distance_sq(goal, (days * vx, days * vy)) ** 0.5
+                score = distance + days * 0.5
+                if score < best_score:
+                    best_score = score
+                    best = depth
+        if best is not None:
+            return best
+        return self.rng.choice(_DEPTHS)
+
     # -----------------------------------------------------
     # Main policy
     # -----------------------------------------------------
@@ -499,22 +581,43 @@ class Player4(Player):
                 reproduce=reproduce,
             )
 
-        # Full strategy requires only eight bytes.
-        if len(s.memory) < 8:
-            return action(self._simple(s, inside))
+        size = len(s.memory)
+        if size == 1:
+            if breeding or s.in_predator_zone:
+                s.memory[0] = 0
+                return action(self._simple(s, inside))
+            return action(self._recover_food(s))
 
-        # Learn currents and update our relative map.
-        currents = self._observe_currents(s)
-        self._update_map(s, target)
+        # Store up to two heading bytes before the two food coordinates.
+        food_offset = min(2, size - 2)
+        currents = self._observe_currents(s, food_offset)
+        self._update_map(s, target, food_offset)
+        food = _read_site(s.memory, food_offset)
 
-        danger = _read_site(s.memory, _PREDATOR)
-        goal = _read_site(s.memory, target)
+        danger = _read_site(s.memory, _PREDATOR) if size >= 8 else None
+        if size == 7:
+            danger = self._coarse_site(s, food, _PREDATOR)
+        goal = food
+        if size == 5:
+            breeding_site = self._coarse_site(s, food, _BREEDING)
+        else:
+            breeding_site = _read_site(s.memory, _BREEDING) if size >= 6 else None
+        if breeding:
+            goal = breeding_site
 
         # Predator escape takes priority over navigation.
         if s.in_predator_zone:
+            if size == 7:
+                # The coarse map can put the predator on the wrong side of us.
+                return action(Depth.SURFACE)
             return action(self._escape(currents, danger))
 
-        # Learn all four current directions.
+        if inside and goal is None:
+            return action(Depth.DEEP)
+
+        if size <= 3:
+            return action(self._drift_toward(s, goal, inside, currents))
+
         for depth in _DEPTHS:
             if depth not in currents:
                 return action(depth)
@@ -533,10 +636,14 @@ class Player4(Player):
         if hypot(*safe_goal) < 0.08 * _RADIUS:
             safe_goal = goal
 
-        # Route around predator zones when possible.
-        waypoint = self._detour(safe_goal, danger)
+        # A coarse danger estimate affects route cost. Use a detour only
+        # when the map stores the full predator coordinates.
+        waypoint = safe_goal if size == 7 else self._detour(safe_goal, danger)
 
         depth = self._travel(waypoint, danger, currents)
+
+        if size == 7 and danger is not None and depth is None:
+            depth = self._drift_toward(s, goal, False, currents)
 
         if depth is None:
             depth = self._explore(s, currents, danger)
