@@ -6,6 +6,7 @@ from core.depth import Depth
 from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
+from players.group4.one_byte import choose_depth
 
 _CELL = OCEAN_SIZE / 256
 _RADIUS = ZONE_RADIUS / _CELL
@@ -23,17 +24,19 @@ _SEARCH_DEPTHS = (
 
 _SECTORS = 15
 
-# Values 1..3 identify the feeding entry depth. Higher values count retry days.
-_ENTRY_DEPTH_COUNT = len(_SEARCH_DEPTHS)
-_RETURN_DAYS = 5
-
-
 def _wrap(x):
     return (x + 128) % 256 - 128
 
 
 def _distance_sq(a, b):
     return _wrap(a[0] - b[0]) ** 2 + _wrap(a[1] - b[1]) ** 2
+
+
+def _first_turn(s):
+    # The initial fish act on their birth day. Offspring first act the next day.
+    return s.age_days == 0 or (
+        s.age_days == 1 and (s.birth_year, s.birth_day_of_year) != (1, 1)
+    )
 
 
 def _read_site(memory, offset):
@@ -140,11 +143,7 @@ class Player4(Player):
 
         # Offspring inherit their parent's memory at the
         # spawn location, before the parent's next drift.
-        first_turn = s.age_days == 0 or (
-            s.age_days == 1 and (s.birth_year, s.birth_day_of_year) != (1, 1)
-        )
-
-        vx, vy = (0.0, 0.0) if first_turn else s.velocity
+        vx, vy = (0.0, 0.0) if _first_turn(s) else s.velocity
 
         vx /= _CELL
         vy /= _CELL
@@ -512,25 +511,6 @@ class Player4(Player):
 
         return s.depth
 
-    def _recover_food(self, s):
-        """Try to cross back into food after drifting out at deep depth."""
-        state = s.memory[0]
-        if s.in_feeding_zone:
-            if s.depth != Depth.DEEP:
-                # Remember the current that actually brought us across the boundary.
-                s.memory[0] = 1 + int(s.depth)
-            return Depth.DEEP
-
-        if 1 <= state <= _ENTRY_DEPTH_COUNT:
-            s.memory[0] = _ENTRY_DEPTH_COUNT + _RETURN_DAYS - 1
-            return Depth(state - 1)
-
-        if state > _ENTRY_DEPTH_COUNT:
-            s.memory[0] = 0 if state == _ENTRY_DEPTH_COUNT + 1 else state - 1
-            return s.depth
-
-        return self._simple(s, False)
-
     def _drift_toward(self, s, goal, inside, currents):
         if goal is None:
             return self._simple(s, inside)
@@ -583,10 +563,7 @@ class Player4(Player):
 
         size = len(s.memory)
         if size == 1:
-            if breeding or s.in_predator_zone:
-                s.memory[0] = 0
-                return action(self._simple(s, inside))
-            return action(self._recover_food(s))
+            return action(choose_depth(s, self.rng))
 
         # Store up to two heading bytes before the two food coordinates.
         food_offset = min(2, size - 2)
