@@ -37,9 +37,10 @@ MIN_NAVIGATION_BYTES = 6
 
 # (minimum bytes, layout), largest first
 TIERS = (
+    (22, Layout(pos=16, head=16, feed=16, pred=16, genes=6)),
     (16, Layout(pos=16, head=8, feed=8, pred=8, genes=6)),
     (10, Layout(pos=11, head=6, feed=7, pred=6, genes=3)),
-    (8, Layout(pos=9, head=5, feed=6, pred=4, genes=0)),
+    (8, Layout(pos=9, head=5, feed=6, pred=4, genes=1)),
     (7, Layout(pos=8, head=4, feed=6, pred=3, genes=0)),
     (6, Layout(pos=7, head=3, feed=5, pred=3, genes=0)),
 )
@@ -65,6 +66,7 @@ class State:
     was_breed: bool = False
     was_pred: bool = False
     genes: int = 0
+    extra: object = None  # extras.Extra, large memories only
 
 
 class _Bits:
