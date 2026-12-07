@@ -22,6 +22,8 @@ PREDATOR_BUFFER = 20.0  # km added to the predator radius to cover estimate erro
 DETOUR_RADIUS = ZONE_RADIUS + 70.0
 DETOUR_POINTS = 8
 WRAPS = (-OCEAN_SIZE, 0.0, OCEAN_SIZE)
+SAFE_RINGS = (0.45, 0.8)  # sample radii inside a threatened zone (x radius)
+SAFE_ANGLES = 8
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,33 @@ class Route:
 
 def delta(a: Vector, b: Vector) -> Vector:
     return torus_delta(a[0], b[0]), torus_delta(a[1], b[1])
+
+
+def safe_aims(center: Vector, aims: list[Vector], pred: Vector | None) -> list[Vector]:
+    """Aim points in the part of a zone that the predator zone does not cover.
+
+    Returns `aims` untouched when the two zones do not meet. Otherwise the
+    covered aims are dropped and points sampled across the whole zone are added.
+    """
+    reach = ZONE_RADIUS + PREDATOR_BUFFER
+    if pred is None or hypot(*delta(center, pred)) >= ZONE_RADIUS + reach:
+        return aims
+    points = list(aims)
+    for ring in SAFE_RINGS:
+        for k in range(SAFE_ANGLES):
+            angle = 2 * pi * k / SAFE_ANGLES
+            points.append(
+                (
+                    center[0] + ring * ZONE_RADIUS * cos(angle),
+                    center[1] + ring * ZONE_RADIUS * sin(angle),
+                )
+            )
+    # prefer a buffer for estimation error, but a thin sliver beats nothing
+    for limit in (reach, ZONE_RADIUS):
+        safe = [p for p in points if hypot(*delta(pred, p)) > limit]
+        if safe:
+            return safe
+    return aims
 
 
 def _pair_solutions(velocities: Velocities, targets: list[Vector]):
@@ -144,11 +173,17 @@ def plan(
     weight: float = 0.0,
     deadline: float | None = None,
 ) -> Route | None:
-    """Cheapest route from `pos` to any of the aim points."""
+    """Cheapest route from `pos` to any of the aim points.
+
+    With a deadline, prefer the longest predator-free route that still makes it.
+    If there is none, weigh travel time against predator exposure as usual.
+    """
     offsets = [w for aim in aims for w in _wrapped(delta(pos, aim))]
-    best = _best_direct(pos, offsets, velocities, pred, weight, deadline)
     if deadline is not None:
-        return best
+        timed = _best_direct(pos, offsets, velocities, pred, weight, deadline)
+        if timed is not None:
+            return timed
+    best = _best_direct(pos, offsets, velocities, pred, weight)
     if best is None:
         # the currents point into a narrow cone: allow more laps of the torus
         far = tuple(k * OCEAN_SIZE for k in range(-4, 5))

@@ -5,7 +5,7 @@ All state lives in the jellyfish's memory (see memory.py).
 """
 
 import random
-from math import cos, hypot, radians, sin
+from math import cos, hypot, inf, radians, sin
 
 from core.action import Action
 from core.constants import DAYS_PER_YEAR, ZONE_RADIUS
@@ -14,7 +14,7 @@ from core.geometry import wrap
 from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
-from players.group8 import genes, tiny, zones
+from players.group8 import extras, genes, homing, tiny, zones
 from players.group8.memory import State, layout_for, load, save
 from players.group8.navigation import (
     Velocities,
@@ -24,6 +24,7 @@ from players.group8.navigation import (
     greedy,
     min_drift,
     plan,
+    safe_aims,
     safe_anchor,
 )
 
@@ -32,6 +33,7 @@ FIRST_WINTER_DAY = 271
 MIN_ZONE_SEPARATION = 2 * ZONE_RADIUS
 WAYPOINT_REACHED = 120.0
 EDGE_FRACTION = 0.75
+SPAWN_SLACK = 5  # spare winter days kept beyond one per remaining offspring
 
 
 class Player8(Player):
@@ -42,13 +44,15 @@ class Player8(Player):
     ) -> None:
         super().__init__(memory_size, lifetime_days, rng)
         self.layout = layout_for(memory_size)
+        self.features = extras.features_for(memory_size)
 
     def act(self, s: JellyfishSnapshot) -> Action:
         original = s.birth_year == 1 and s.birth_day_of_year == 1
         founder = original and s.age_days == 0
         newborn = not original and s.age_days == 1
         if self.layout is None:
-            return tiny.act(s, self.rng, newborn, founder)
+            small = homing if len(s.memory) >= homing.MIN_BYTES else tiny
+            return small.act(s, self.rng, newborn, founder)
 
         state = load(s.memory, self.layout)
         if founder:
@@ -62,14 +66,23 @@ class Player8(Player):
                 wrap(state.pos[1] + s.velocity[1]),
             )
 
+        if self.features.bits:
+            state.extra = extras.load(s.memory, self.features)
+            if newborn:
+                extras.forget_journey(state.extra)
+
         self._learn_heading(s, state)
         self._observe_zones(s, state, first_turn=founder or newborn)
+        if state.extra is not None:
+            extras.observe(s, state, state.extra, founder or newborn)
         depth = self._choose_depth(s, state)
 
         state.was_feed = s.in_feeding_zone
         state.was_breed = s.in_breeding_zone
         state.was_pred = s.in_predator_zone
         save(s.memory, self.layout, state, self.rng)
+        if state.extra is not None:
+            extras.save(s.memory, state.extra, self.rng)
         return Action(Depth(depth))
 
     # ------------------------------------------------------------- sensing
@@ -99,6 +112,8 @@ class Player8(Player):
             state.feed = self._shifted(state.feed, shift)
             if state.pred is not None:
                 state.pred = self._shifted(state.pred, shift)
+            if state.extra is not None:
+                extras.shift(state.extra, shift)
 
         if state.feed_known:
             state.feed = zones.refine(
@@ -145,8 +160,14 @@ class Player8(Player):
         to_breed = s.season in (Season.FALL, Season.WINTER) and capacity > 0
 
         if s.in_predator_zone and state.pred is not None:
+            if not (to_breed or state.feed_known):
+                return escape(state.pos, state.pred, velocities, state.feed)
+            # Pressing on may beat the quickest exit: let the route cost decide.
             goal = breed if to_breed else state.feed
-            return escape(state.pos, state.pred, velocities, goal)
+            route = self._route(state, goal, velocities, traits)
+            if route.days == inf:  # no known mix of currents gets there
+                return escape(state.pos, state.pred, velocities, goal)
+            return route.depth
 
         if s.season == Season.SUMMER:
             if s.in_feeding_zone:
@@ -154,21 +175,25 @@ class Player8(Player):
             return self._seek_feeding(state, velocities, traits)
 
         hover = hypot(*min_drift(velocities)) < 1e-6
+        # One offspring per day, so arriving mid-winter can still be early enough.
+        # A negative margin (a heritable trait) means planning to arrive late.
+        latest = DAYS_PER_YEAR - capacity - SPAWN_SLACK
+        breed_by = min(FIRST_WINTER_DAY - traits.margin, latest)
         if to_breed:
             if s.in_breeding_zone:
                 return dwell(state.pos, breed, velocities, state.pred)
             early = s.season == Season.FALL and s.in_feeding_zone and hover
             if early:
                 route = self._route(state, breed, velocities, traits)
-                days_left = FIRST_WINTER_DAY - s.day_of_year
-                if route.days + traits.margin < days_left:
+                needed = max(route.days, extras.trip_days(state.extra, True))
+                if needed < breed_by - s.day_of_year:
                     return dwell(state.pos, state.feed, velocities, state.pred)
             return self._route(
                 state,
                 breed,
                 velocities,
                 traits,
-                deadline=max(0, FIRST_WINTER_DAY - s.day_of_year - traits.margin),
+                deadline=max(0, breed_by - s.day_of_year),
             ).depth
 
         # Nothing left to spawn: the next deadline is the start of summer.
@@ -179,7 +204,8 @@ class Player8(Player):
         route = self._route(state, state.feed, velocities, traits)
         if s.in_breeding_zone:
             days_left = (FIRST_SUMMER_DAY - s.day_of_year) % DAYS_PER_YEAR
-            if route.days + traits.margin < days_left:
+            needed = max(route.days, extras.trip_days(state.extra, False))
+            if needed + traits.margin < days_left:
                 return dwell(state.pos, breed, velocities, state.pred)
         if s.in_feeding_zone:
             return dwell(state.pos, state.feed, velocities, state.pred)
@@ -230,7 +256,18 @@ class Player8(Player):
             aims.append(return_side)
             if state.pred is not None:
                 aims.append(safe_anchor(center, state.pred))
-        route = plan(state.pos, aims, velocities, state.pred, traits.predator_weight)
+        if center == state.feed:
+            spot = extras.good_spot(state.extra, center)
+            if spot is not None:
+                aims.append(spot)
+        route = plan(
+            state.pos,
+            safe_aims(center, aims, state.pred),
+            velocities,
+            state.pred,
+            traits.predator_weight,
+            deadline,
+        )
         if route is None:
             return greedy(state.pos, center, velocities)
         return route
@@ -241,7 +278,13 @@ class Player8(Player):
         # Explore: the feeding zone is at least two radii from the breeding zone.
         here = hypot(*delta(state.pos, state.feed))
         from_breed = hypot(*delta((0.0, 0.0), state.feed))
-        if here < WAYPOINT_REACHED or from_breed < MIN_ZONE_SEPARATION:
+        stale = here < WAYPOINT_REACHED or from_breed < MIN_ZONE_SEPARATION
+        mapped = state.extra is not None and state.extra.features.visited
+        if mapped and (stale or extras.is_visited(state.extra, state.feed)):
+            waypoint = extras.next_waypoint(state.extra, state.pos, self.rng)
+            if waypoint is not None:
+                state.feed, stale = waypoint, False
+        if stale:
             while True:
                 waypoint = (self.rng.uniform(0, 1000), self.rng.uniform(0, 1000))
                 if (
