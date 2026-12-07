@@ -215,7 +215,10 @@ def navigate(
     if memory[plan_offset + 2] == memory[plan_offset + 4] == 0:
         season_end = DAYS_PER_YEAR if breeding else 2 * DAYS_PER_SEASON
         season_left = (season_end - snapshot.day_of_year) % DAYS_PER_YEAR
-        deadline = min(season_left, max(0, lifetime_days - snapshot.age_days - 1))
+        days_left = min(season_left, lifetime_days - snapshot.age_days - 1)
+        # Arrive early enough to spend the remaining capacity one birth at a time.
+        spawn_days = snapshot.reproduction_capacity - 1 if breeding else 0
+        deadline = max(0, days_left - spawn_days)
         plan = travel_plan(position, center, velocities, predator, deadline=deadline)
         if plan is not None:
             memory[plan_offset + 1 : plan_offset + 5] = bytes(plan)
@@ -247,9 +250,11 @@ def search_depth(
     surface = velocities[0]
     sideways = [abs(surface[0] * vy - surface[1] * vx) / 40 for vx, vy in velocities]
     secondary = max(range(1, 4), key=lambda depth: sideways[depth])
+    if sideways[secondary] < 0.1:
+        return Depth.SURFACE
     shift_days = min(
         MAXIMUM_SIDEWAYS_DAYS,
-        ceil(SEARCH_LANE_SPACING_KM / max(0.001, sideways[secondary])),
+        ceil(SEARCH_LANE_SPACING_KM / sideways[secondary]),
     )
     cycle_days = SEARCH_SWEEP_DAYS + shift_days
     if not snapshot.memory[phase_slot]:
