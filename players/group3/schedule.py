@@ -12,6 +12,7 @@ SUMMER_START_DAY = 91
 LAST_DAY_OF_SUMMER = 180
 LAST_DAY_OF_WINTER = 360
 ARRIVAL_MARGIN_DAYS = 5
+ARRIVAL_MARGIN_DAYS_FEEDING = 2  # Arrive earlier for feeding to maximize eat days
 
 
 def scheduled_departure_day(
@@ -81,5 +82,5 @@ def should_leave_for_feeding(day_of_year: int, travel_days: int) -> bool:
         travel_days,
         SUMMER_START_DAY,
         LAST_DAY_OF_SUMMER,
-        ARRIVAL_MARGIN_DAYS,
+        ARRIVAL_MARGIN_DAYS_FEEDING,
     )
