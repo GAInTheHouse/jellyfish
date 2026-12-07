@@ -35,18 +35,19 @@ _SPEEDS = tuple(depth.speed for depth in _DEPTHS)
 _SLOW_FIRST = tuple(sorted(_DEPTHS, key=lambda d: d.speed))
 _FEEDING, _BREEDING, _PREDATOR, _EDGE = range(4)
 
-# bytes -> (vector bits, leftover bits, heading bits, predator vector)
+# bytes -> (vector bits, leftover bits, heading bits, predator vector,
+#           breeding offset bits per axis; 0 = same as vector bits)
 _TABLE = {
-    3: (5, 1, 0, False),
-    4: (7, 1, 0, False),
-    5: (8, 3, 0, False),
-    6: (8, 3, 2, False),
-    7: (9, 3, 3, False),
-    8: (6, 3, 5, True),  # predator vector beats precision (fix 1)
-    9: (7, 2, 6, True),
-    10: (8, 3, 6, True),
-    11: (9, 4, 6, True),
-    12: (10, 3, 7, True),
+    3: (5, 1, 0, False, 0),
+    4: (7, 1, 0, False, 0),  # rel offset REVERTED Dec 6: lost -0.77, h=1 too coarse
+    5: (8, 3, 2, False, 4),  # rel offset Dec 6: breeding 4 bits, h=2, torus
+    6: (8, 3, 2, False, 0),
+    7: (9, 3, 3, False, 0),
+    8: (6, 3, 5, True, 0),  # predator vector beats precision (fix 1)
+    9: (7, 2, 6, True, 0),
+    10: (8, 3, 6, True, 0),
+    11: (9, 4, 6, True, 0),
+    12: (10, 3, 7, True, 0),
 }
 _PLANNER_HEADING_BITS = 5
 _MIN_GRID_CELLS = 16  # 4 x 4 cells of 250 km
@@ -62,6 +63,8 @@ class Layout:
     h: int = 0
     predator: bool = False
     edge: bool = False
+    d: int = 0  # breeding offset bits per axis (0 = same as v)
+    single: bool = False  # Idea A Dec 6: only the feeding vector, no breeding slot
     grid_x: int = 0  # grid columns (0 = no grid)
     grid_y: int = 0
     gene: int = 0  # bits for the caution gene
@@ -69,7 +72,16 @@ class Layout:
 
     @property
     def vectors(self) -> int:
+        if self.single:
+            return 1
         return 2 + self.predator + self.edge
+
+    @property
+    def breed_bits(self) -> int:
+        """Bits per axis for the breeding slot (offset from feeding)."""
+        if self.single:
+            return 0
+        return self.d if self.d else self.v
 
     @property
     def flags(self) -> int:
@@ -82,7 +94,10 @@ class Layout:
         return (
             2 * self.r
             + self.flags
-            + 2 * self.v * self.vectors
+            + 2 * self.v
+            + 2 * self.breed_bits
+            + 2 * self.v * self.predator
+            + 2 * self.v * self.edge
             + 4 * self.h
             + self.gene
             + self.gene2
@@ -93,9 +108,19 @@ class Layout:
         return (self.header_bits + 7) // 8
 
 
-def _bits(v, r, h, predator, edge) -> int:
-    vectors = 2 + predator + edge
-    return 2 * r + 1 + predator + edge + 2 * v * vectors + 4 * h
+def _bits(v, r, h, predator, edge, d: int = 0, single: bool = False) -> int:
+    breed = 0 if single else (d if d else v)
+    return (
+        2 * r
+        + 1
+        + predator
+        + edge
+        + 2 * v
+        + 2 * breed
+        + 2 * v * predator
+        + 2 * v * edge
+        + 4 * h
+    )
 
 
 def _genes(slack: int) -> tuple[int, int]:
@@ -103,15 +128,47 @@ def _genes(slack: int) -> tuple[int, int]:
     return first, min(_MAX_GENE, slack - first)
 
 
-def make_layout(memory: int) -> Layout:
+def make_layout(memory: int, single: bool = False) -> Layout:
     """The layout for a memory size. Every byte adds or widens something."""
     total = 8 * memory
     if memory <= 2:
         return Layout(memory, hints=True, h=2 if memory == 2 else 0)
+    if single and memory == 4:
+        # Idea A Dec 6: only the feeding vector; freed bits buy h=3 headings.
+        v, r, h, predator, d = 7, 1, 3, False, 0
+        gene, gene2 = _genes(total - _bits(v, r, h, predator, False, d, True))
+        return Layout(
+            memory,
+            v=v,
+            r=r,
+            h=h,
+            predator=predator,
+            d=d,
+            single=True,
+            gene=gene,
+            gene2=gene2,
+        )
+    if single and memory == 3:
+        # Idea A Dec 6 at 3 B: only the feeding vector; freed bits buy h=2 headings.
+        v, r, h, predator, d = 5, 1, 2, False, 0
+        gene, gene2 = _genes(total - _bits(v, r, h, predator, False, d, True))
+        return Layout(
+            memory,
+            v=v,
+            r=r,
+            h=h,
+            predator=predator,
+            d=d,
+            single=True,
+            gene=gene,
+            gene2=gene2,
+        )
     if memory in _TABLE:
-        v, r, h, predator = _TABLE[memory]
-        gene, gene2 = _genes(total - _bits(v, r, h, predator, False))
-        return Layout(memory, v=v, r=r, h=h, predator=predator, gene=gene, gene2=gene2)
+        v, r, h, predator, d = _TABLE[memory]
+        gene, gene2 = _genes(total - _bits(v, r, h, predator, False, d))
+        return Layout(
+            memory, v=v, r=r, h=h, predator=predator, d=d, gene=gene, gene2=gene2
+        )
 
     v, r, h, edge = 10, 3, 7, False
     while True:
@@ -163,42 +220,71 @@ class AdaptiveBrain(CompactBrain):
     min_progress = 0.3  # 3-7 B: keep a current if this share of it helps
     explore_scale = 1.0  # multiplies explore_switch_chance
     route_check = True  # travelling: detour round a predator zone on the route
-    slow_hover = False  # inside the target, only ever switch to slow currents
-    capacity_target = False  # fall/winter: head for breeding only with capacity
     g4_style = True  # 1 B: deep inside, surface in predator, fast-only search
-    avoid_chance = 0.5  # g4_two == 3: how often to steer off that current
     g4_capacity = True  # 1-2 B: target breeding only with capacity left
     g4_breed_known = True  # 1-2 B: spend a bit on "breeding current known"
+    torus_travel = True  # 3-7 B with headings: choose rides that wrap around (confirmed Dec 6: +0.68 avg at 6 B, +0.46 at 7 B over 60 fresh seeds, 2 of 3 blocks significant)
+    drop_breeding = True  # 4 B Idea A Dec 6 CONFIRMED: no breeding vector; freed bits buy h=3 headings + torus (+1.56 avg over 40 fresh seeds, 31 better / 4 worse / 5 tied)
+    drop_breeding_3b = True  # 3 B Idea A Dec 6 CONFIRMED: no breeding vector; freed bits buy h=2 headings + torus (+1.35 avg over 40 fresh seeds, 27 better / 8 worse / 5 tied)
+    ride_day_cost = 2.0  # km per day ridden
+    ride_hysteresis_km = 10.0
     g4_max_bytes = 2  # use the 1-byte g4 rules up to this size
     g4_two = 2  # 2 B: 1 = fast search only, 2 = full 1-byte g4 rules
-    deep_hold = False  # 3-7 B: always deep inside the target
     surface_escape = True  # 3-7 B: surface in the predator zone (target known)
-    planner_escape = False  # 8+ B: in the predator zone, leave it fastest
     fast_explore = True  # 3-7 B, target unknown: surface in predator, fast search
     route_margin_km = 40.0  # how far outside the predator zone the detour goes
 
     def __init__(self, rng, memory_size: int) -> None:
         super().__init__(rng)
-        layout = self.layout = make_layout(memory_size)
+        single = (self.drop_breeding and memory_size == 4) or (
+            self.drop_breeding_3b and memory_size == 3
+        )
+        layout = self.layout = make_layout(memory_size, single=single)
         self._planner = layout.h >= _PLANNER_HEADING_BITS and not layout.hints
         if layout.hints:
             return
         v, r = layout.v, layout.r
+        d = layout.breed_bits
         self._fine_bits = v + r
         self._fine_mask = (1 << self._fine_bits) - 1
         self._fine_per_km = (1 << self._fine_bits) / _WORLD
         self._v_mask = (1 << v) - 1
         self._r_mask = (1 << r) - 1
+        # Breeding slot (offset from feeding): d bits per axis, after feeding.
+        self._d_mask = (1 << d) - 1
+        self._fine_bits_d = d + r
+        self._fine_mask_d = (1 << self._fine_bits_d) - 1
+        self._fine_per_km_d = (1 << self._fine_bits_d) / _WORLD
         self._flag_at = 2 * r
         self._vec_at = 2 * r + layout.flags
-        self._head_at = self._vec_at + 2 * v * layout.vectors
+        self._breed_at = self._vec_at + 2 * v
+        self._head_at = (
+            self._vec_at + 2 * v + 2 * d + 2 * v * layout.predator + 2 * v * layout.edge
+        )
         self._gene_at = self._head_at + 4 * layout.h
         self._gene2_at = self._gene_at + layout.gene
-        names = [_FEEDING, _BREEDING]
+        names = [_FEEDING] if layout.single else [_FEEDING, _BREEDING]
         names += [_PREDATOR] * layout.predator + [_EDGE] * layout.edge
         self._slot = {name: i for i, name in enumerate(names)}
         flagged = [_FEEDING] + [_PREDATOR] * layout.predator + [_EDGE] * layout.edge
         self._known_flag = {name: 1 << i for i, name in enumerate(flagged)}
+        # Bit position and mask for each of the 2*count vector components.
+        # Feeding uses v bits; breeding uses d bits; predator/edge use v bits.
+        dmask = (1 << d) - 1
+        pos, masks = [], []
+        pos += [self._vec_at, self._vec_at + v]
+        masks += [self._v_mask, self._v_mask]
+        nxt = self._vec_at + 2 * v
+        if not layout.single:
+            pos += [self._breed_at, self._breed_at + d]
+            masks += [dmask, dmask]
+            nxt = self._breed_at + 2 * d
+        for _ in range(layout.predator + layout.edge):
+            pos += [nxt, nxt + v]
+            masks += [self._v_mask, self._v_mask]
+            nxt += 2 * v
+        self._vec_pos = pos
+        self._vec_mask = masks
 
     # ------------------------------------------------------------- headings
     def _velocity_table(self, headings: int):
@@ -252,8 +338,6 @@ class AdaptiveBrain(CompactBrain):
     def _target_zone(self, s: JellyfishSnapshot) -> int:
         if s.season in (Season.SPRING, Season.SUMMER):
             return _FEEDING
-        if self.capacity_target and s.reproduction_capacity == 0:
-            return _FEEDING  # nothing to breed: be at the food when summer opens
         return _BREEDING
 
     def _fast_search(self, s: JellyfishSnapshot) -> Depth:
@@ -303,20 +387,6 @@ class AdaptiveBrain(CompactBrain):
         m[0] |= feed_known << 7
         if self.g4_breed_known:
             m[0] |= breed_known << 5
-        if self.g4_two == 3 and len(m) > 1:  # byte 2: the current that met the predator
-            b1 = m[1]
-            bad, bad_known, was_pred = b1 & 3, (b1 >> 2) & 1, (b1 >> 3) & 1
-            if s.in_predator_zone and not was_pred and not in_target:
-                bad, bad_known = depth, 1
-            m[1] = bad | bad_known << 2 | int(s.in_predator_zone) << 3
-            travelling = not in_target and not s.in_predator_zone
-            if (
-                bad_known
-                and travelling
-                and choice.value == bad
-                and self.rng.random() < self.avoid_chance
-            ):
-                choice = self.rng.choice([d for d in _DEPTHS[:3] if d.value != bad])
         return choice
 
     def _hint_depth(self, s: JellyfishSnapshot) -> Depth:
@@ -365,8 +435,6 @@ class AdaptiveBrain(CompactBrain):
                     if code_of(d) == code_of(depth):
                         return _DEPTHS[d]
             return s.depth
-        if in_target and self.slow_hover and not has_headings:
-            return _SLOW_FIRST[0]  # without headings the slowest stays longest
         if in_target:
             for d in _SLOW_FIRST:
                 if d.value != exit_hint and (
@@ -402,17 +470,20 @@ class AdaptiveBrain(CompactBrain):
         m = s.memory
         hb = layout.header_bytes
         bits = int.from_bytes(m[:hb], "little")
-        r, v, h = layout.r, layout.v, layout.h
+        r, h = layout.r, layout.h
         r_mask, v_mask = self._r_mask, self._v_mask
+        d_mask = self._d_mask
         fine_bits, fine_mask = self._fine_bits, self._fine_mask
         fine_per_km = self._fine_per_km
+        fine_bits_d, fine_mask_d = self._fine_bits_d, self._fine_mask_d
+        fine_per_km_d = self._fine_per_km_d
         rnd = self.rng.random
 
         res_x = bits & r_mask
         res_y = (bits >> r) & r_mask
         flags = (bits >> self._flag_at) & ((1 << layout.flags) - 1)
         count = layout.vectors
-        vec = [(bits >> (self._vec_at + i * v)) & v_mask for i in range(2 * count)]
+        vec = [(bits >> pos) & mask for pos, mask in zip(self._vec_pos, self._vec_mask)]
         headings = (bits >> self._head_at) & ((1 << (4 * h)) - 1) if h else 0
         gene = (bits >> self._gene_at) & ((1 << layout.gene) - 1)
         gene2 = (bits >> self._gene2_at) & ((1 << layout.gene2) - 1)
@@ -429,13 +500,44 @@ class AdaptiveBrain(CompactBrain):
             ix += (rnd() < fx - ix) + res_x
             iy += (rnd() < fy - iy) + res_y
             shift_x, shift_y = ix >> r, iy >> r
+            # Breeding slot (d-scale) shift, from the pre-update leftovers.
+            # It drifts only while it holds the birthplace; once feeding is
+            # known it holds the fixed offset and must not move.
+            feed_known = bool(flags & self._known_flag[_FEEDING])
+            shift_dx = shift_dy = 0
+            if not feed_known:
+                fxd, fyd = vx * fine_per_km_d, vy * fine_per_km_d
+                ixd, iyd = floor(fxd), floor(fyd)
+                ixd += (rnd() < fxd - ixd) + res_x
+                iyd += (rnd() < fyd - iyd) + res_y
+                shift_dx, shift_dy = ixd >> r, iyd >> r
             res_x, res_y = ix & r_mask, iy & r_mask
-            if shift_x or shift_y:
+            if shift_x or shift_y or shift_dx or shift_dy:
+                breed_i = 2 * self._slot[_BREEDING] if not layout.single else -1
                 for i in range(0, 2 * count, 2):
-                    vec[i] = (vec[i] - shift_x) & v_mask
-                    vec[i + 1] = (vec[i + 1] - shift_y) & v_mask
+                    if i == breed_i:
+                        if not feed_known:
+                            vec[i] = (vec[i] - shift_dx) & d_mask
+                            vec[i + 1] = (vec[i + 1] - shift_dy) & d_mask
+                    else:
+                        vec[i] = (vec[i] - shift_x) & self._vec_mask[i]
+                        vec[i + 1] = (vec[i + 1] - shift_y) & self._vec_mask[i + 1]
 
         def load(name: int) -> tuple[float, float]:
+            if name == _BREEDING:
+                # d-scale decode of the breeding slot. Before feeding is
+                # found it holds the birthplace B; after, it holds the
+                # offset D from the feeding centre, so return F + D.
+                out = []
+                for value, res in ((vec[2], res_x), (vec[3], res_y)):
+                    fine = ((value << r) - res) & fine_mask_d
+                    if fine >= 1 << (fine_bits_d - 1):
+                        fine -= 1 << fine_bits_d
+                    out.append(fine / fine_per_km_d)
+                if flags & self._known_flag[_FEEDING]:
+                    fx, fy = load(_FEEDING)
+                    return fx + out[0], fy + out[1]
+                return out[0], out[1]
             i = 2 * self._slot[name]
             out = []
             for value, res in ((vec[i], res_x), (vec[i + 1], res_y)):
@@ -446,6 +548,13 @@ class AdaptiveBrain(CompactBrain):
             return out[0], out[1]
 
         def store(name: int, vector) -> None:
+            if name == _BREEDING:
+                for k, (km, res) in enumerate(((vector[0], res_x), (vector[1], res_y))):
+                    steps = (km * fine_per_km_d + res) / (1 << r)
+                    whole = floor(steps)
+                    whole += rnd() < steps - whole
+                    vec[2 + k] = whole & d_mask
+                return
             i = 2 * self._slot[name]
             for k, (km, res) in enumerate(((vector[0], res_x), (vector[1], res_y))):
                 steps = (km * fine_per_km + res) / (1 << r)
@@ -458,6 +567,9 @@ class AdaptiveBrain(CompactBrain):
             distance = hypot(*vector)
             if inside != (distance <= _RADIUS):
                 if distance < 1e-6:
+                    # A (0,0) estimate means "centre is right here", which
+                    # is wrong once the jellyfish has drifted out. Point it
+                    # due east instead of an arbitrary direction.
                     vector = (_RADIUS, 0.0)
                 else:
                     scale = _RADIUS / distance
@@ -470,7 +582,8 @@ class AdaptiveBrain(CompactBrain):
             code = round(s.heading / 360 * (1 << h)) % (1 << h)
             headings = (headings & ~(((1 << h) - 1) << shift)) | (code << shift)
         if newborn:
-            store(_BREEDING, (0.0, 0.0))
+            if not layout.single:
+                store(_BREEDING, (0.0, 0.0))
             gene = self._mutate(gene, layout.gene)
             gene2 = self._mutate(gene2, layout.gene2)
 
@@ -478,8 +591,13 @@ class AdaptiveBrain(CompactBrain):
         feed_flag = self._known_flag[_FEEDING]
         if not flags & feed_flag:
             if s.in_feeding_zone:
+                birth = load(_BREEDING) if not layout.single else (0.0, 0.0)
                 flags |= feed_flag
-                store(_FEEDING, (0.0, 0.0))
+                feed_vec = (0.0, 0.0)
+                store(_FEEDING, feed_vec)
+                if not layout.single:
+                    # Breeding slot now holds the offset D = B - F.
+                    store(_BREEDING, (birth[0] - feed_vec[0], birth[1] - feed_vec[1]))
         else:
             refine(_FEEDING, s.in_feeding_zone)
 
@@ -514,7 +632,7 @@ class AdaptiveBrain(CompactBrain):
         # 4. Write the header back (grid bytes come after it).
         bits = res_x | (res_y << r) | (flags << self._flag_at)
         for i, value in enumerate(vec):
-            bits |= value << (self._vec_at + i * v)
+            bits |= value << self._vec_pos[i]
         bits |= headings << self._head_at
         bits |= gene << self._gene_at
         bits |= gene2 << self._gene2_at
@@ -528,7 +646,9 @@ class AdaptiveBrain(CompactBrain):
         caution = self._factor(gene, layout.gene)
         restless = self._factor(gene2, layout.gene2)
         feeding_season = self._target_zone(s) == _FEEDING
-        known_target = not feeding_season or flags & feed_flag
+        known_target = (not feeding_season or flags & feed_flag) and not (
+            layout.single and not feeding_season
+        )
         if not self._planner:
             return self._targets_decision(
                 s, load, feeding_season, known_target, headings, caution, restless
@@ -570,6 +690,28 @@ class AdaptiveBrain(CompactBrain):
             store(_PREDATOR, ((best[0] + old[0]) / 2, (best[1] + old[1]) / 2))
         else:
             store(_PREDATOR, candidates[self.rng.random() < 0.5])
+
+    _RIDE_DAYS = (1, 2, 4, 8, 12, 16, 24, 32, 40, 50)
+
+    def _ride_choice(self, s, target, headings) -> Depth:
+        """Pick the current whose ride (up to ~50 days, wrapping around the
+        torus) passes closest to the target; days ridden cost a little."""
+        table = self._velocity_table(headings)
+
+        def score(d: Depth) -> float:
+            vx, vy = table[d.value]
+            best = float("inf")
+            for days in self._RIDE_DAYS:
+                dx = (target[0] - days * vx + 500.0) % _WORLD - 500.0
+                dy = (target[1] - days * vy + 500.0) % _WORLD - 500.0
+                best = min(best, hypot(dx, dy) + self.ride_day_cost * days)
+            return best
+
+        scores = {d: score(d) for d in _DEPTHS}
+        best = min(scores, key=scores.get)
+        if scores[s.depth] <= scores[best] + self.ride_hysteresis_km:
+            return s.depth
+        return best
 
     def _detour(self, aim, predator):
         """If the straight route to `aim` crosses the predator zone, aim at a
@@ -616,8 +758,6 @@ class AdaptiveBrain(CompactBrain):
         in_target = s.in_feeding_zone if feeding_season else s.in_breeding_zone
         if self.surface_escape and s.in_predator_zone and not in_target:
             return Depth.SURFACE
-        if self.deep_hold and in_target:
-            return Depth.DEEP
         vx, vy = s.velocity
         speed = hypot(vx, vy)
         ahead = hypot(target[0] - vx, target[1] - vy)
@@ -625,6 +765,8 @@ class AdaptiveBrain(CompactBrain):
             keep = ahead <= self.hold_radius_km * caution or ahead < hypot(*target)
         else:
             keep = speed > 0 and hypot(*target) - ahead >= self.min_progress * speed
+        if self.torus_travel and self.layout.h and not in_target:
+            return self._ride_choice(s, target, headings)
         if keep:
             return s.depth
         if self.layout.h:  # the current that brings it closest
@@ -635,9 +777,6 @@ class AdaptiveBrain(CompactBrain):
                     target[0] - table[d.value][0], target[1] - table[d.value][1]
                 ),
             )
-        if in_target and self.slow_hover:
-            # the slowest current other than this one (deep <-> medium)
-            return next(d for d in _SLOW_FIRST if d != s.depth)
         return _DEPTHS[(s.depth.value + 1) % 4]
 
     # ---------------------------------------------------- planner (8+ B)
@@ -687,16 +826,6 @@ class AdaptiveBrain(CompactBrain):
         caution,
     ) -> Depth:
         zone = _FEEDING if feeding_season else _BREEDING
-        if self.planner_escape and s.in_predator_zone and not in_target:
-            if predator is None:
-                return Depth.SURFACE
-            return max(
-                _DEPTHS,
-                key=lambda d: hypot(
-                    predator[0] - velocities[d.value][0],
-                    predator[1] - velocities[d.value][1],
-                ),
-            )
         aim = target if predator is None else self._safe_aim(target, predator)
         if self.route_check and predator is not None and not in_target:
             aim = self._detour(aim, predator)
