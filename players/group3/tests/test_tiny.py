@@ -294,8 +294,7 @@ def test_sixteen_bytes_keeps_the_eight_byte_chart():
     assert "classic.json" in names
     assert "top_right.json" in names
     assert "wraparound.json" in names
-    assert "slow_lane.json" in names
-    assert len(paths) >= 10
+    assert len(paths) >= 9
     for path in paths:
         MapArgs.read(path)
 

@@ -856,12 +856,15 @@ def handle_travel(
         state.mode = arrival_mode
         clear_plan(state)
         return None
-    
+
     # Re-plan if we just discovered predator and current route crosses it
     predator = state.zones[ZoneIndex.PREDATOR]
-    if (predator.center_known and not state.plan_repeats 
-        and not is_plan_finished(state) 
-        and navigation.plan_total_days(state.plan_days_per_depth) > 0):
+    if (
+        predator.center_known
+        and not state.plan_repeats
+        and not is_plan_finished(state)
+        and navigation.plan_total_days(state.plan_days_per_depth) > 0
+    ):
         pred_offset = predator_center_offset(state)
         if pred_offset is not None:
             velocities = current_velocities(state)
@@ -878,7 +881,7 @@ def handle_travel(
                         )
                         if new_pred_days < current_pred_days:
                             set_plan(state, new_plan, repeats=False)
-    
+
     velocities = current_velocities(state)
     jog = rim_jog_depth(
         state, snapshot, velocities[navigation.depth_fastest(velocities)]

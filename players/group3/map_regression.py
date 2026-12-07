@@ -1,8 +1,13 @@
 """Score group 3 on the fixed maps at each memory size.
 
 Usage (from the repository root):
-    uv run python players/group3/map_regression.py
+    uv run python players/group3/map_regression.py --candidates shipped
     uv run python players/group3/map_regression.py --memories 1 --seeds 1
+
+Every memory size, map, and seed is one job in a single process pool, so the
+six memory modes run together instead of one size after another. Workers
+default to the machine's CPU count. Longer memories are queued first so a
+short job can fill a worker that finishes early.
 
 The grid is the maps under maps/group1, maps/group3, maps/group5,
 maps/group7, and maps/template, plus maps/slow_lane.json. Seeds 1..5,
@@ -24,8 +29,10 @@ if str(_ROOT) not in sys.path:
 
 import argparse
 import csv
+import os
 import random
 import statistics
+import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime
@@ -218,7 +225,12 @@ def main() -> None:
     parser.add_argument("--memories", nargs="+", type=int, default=list(MEMORIES))
     parser.add_argument("--seeds", nargs="+", type=int, default=list(SEEDS))
     parser.add_argument("--candidates", nargs="+", default=None)
-    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=os.cpu_count() or 4,
+        help="process pool size (default: CPU count)",
+    )
     args = parser.parse_args()
     paths = map_paths()
     jobs = []
@@ -228,18 +240,31 @@ def main() -> None:
             for path in paths:
                 for seed in args.seeds:
                     jobs.append((str(path), candidate, memory, seed))
+    # Longest memories first. A 1024-byte commute that lives the full 3600
+    # days should already be running while a 1-byte sweep finishes.
+    jobs.sort(key=lambda job: (-job[2], job[0], job[1], job[3]))
+    print(
+        f"jobs {len(jobs)}  workers {args.workers}  "
+        f"memories {sorted(set(args.memories))}",
+        flush=True,
+    )
     rows: list[dict] = []
+    started = time.monotonic()
+    done_count = 0
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         futures = [pool.submit(_run_one, job) for job in jobs]
         for done in as_completed(futures):
             row = done.result()
             rows.append(row)
+            done_count += 1
             print(
-                f"{row['map']} {row['candidate']} M{row['memory_bytes']} "
-                f"seed {row['seed']} births {row['births']} "
-                f"final {row['final_population']} extinct {row['extinct_day']}",
+                f"[{done_count}/{len(jobs)}] {row['map']} {row['candidate']} "
+                f"M{row['memory_bytes']} seed {row['seed']} "
+                f"births {row['births']} final {row['final_population']} "
+                f"extinct {row['extinct_day']}",
                 flush=True,
             )
+    print(f"elapsed {time.monotonic() - started:.0f}s", flush=True)
     RESULTS.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     path = RESULTS / f"maps_{stamp}.csv"
