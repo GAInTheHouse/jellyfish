@@ -11,6 +11,7 @@ rides the slowest mix through the zone instead of holding still. If danger
 overlaps the destination, the jellyfish aims for the safer side.
 
 What is remembered, and how finely, depends on the memory size (see _SMALL_LAYOUTS).
+Below 4 bytes there is no room for a map, and lineage.py takes over.
 """
 
 from functools import lru_cache
@@ -23,6 +24,7 @@ from core.depth import Depth
 from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
+from players.group5.lineage import lineage_act
 
 # Distances are in km and velocities in km/day. Memory stores sites on a grid.
 _HALF = OCEAN_SIZE / 2
@@ -49,6 +51,9 @@ _SEARCH_DEPTHS = (Depth.SURFACE, Depth.SHALLOW)
 
 _HOLD_DRIFT = 1.0  # Below this unavoidable drift (km/day) a jellyfish can hold still.
 _HORIZON = 3  # Days used to steer back to a station.
+# Planning a trip, a day spent in the predator zone costs as much as arriving
+# this many days off schedule.
+_DANGER_DAY_COST = 8.0
 _ANGLE_BINS = 360
 _DANGER_BERTH = 1.1  # Keep this many radii from the estimated predator center.
 _ESCAPE_MARGIN = 10.0  # km; when escaping, assume we are at least this far inside.
@@ -109,9 +114,15 @@ def _mix_closest(p: Point, velocities: tuple[Point, ...]) -> Point:
     )
 
 
-def _top_speed(ux: float, uy: float, velocities: tuple[Point, ...]) -> float:
-    """Fastest average speed along the unit heading (ux, uy); 0 if unreachable."""
-    best = 0.0
+def _speed_range(
+    ux: float, uy: float, velocities: tuple[Point, ...]
+) -> tuple[float, float]:
+    """Slowest and fastest average speed along the unit heading (ux, uy).
+
+    Both are 0 if no mix goes that way. The slowest is 0 when the mixes can
+    cancel out, and otherwise the speed at which the heading enters the mixes.
+    """
+    low, high = inf, 0.0
     for a, b in combinations(velocities, 2):
         ex, ey = b[0] - a[0], b[1] - a[1]
         det = ex * uy - ux * ey
@@ -120,27 +131,33 @@ def _top_speed(ux: float, uy: float, velocities: tuple[Point, ...]) -> float:
         # Solve s * u = a + t * (b - a) for s >= 0 and 0 <= t <= 1.
         s = (ex * a[1] - ey * a[0]) / det
         t = (ux * a[1] - uy * a[0]) / det
-        if -1e-9 <= t <= 1 + 1e-9:
-            best = max(best, s)
-    return best
+        if -1e-9 <= t <= 1 + 1e-9 and s >= 0:
+            low, high = min(low, s), max(high, s)
+    if high == 0.0:
+        return 0.0, 0.0
+    if _mix_closest((0.0, 0.0), velocities) == (0.0, 0.0):
+        low = 0.0
+    return low, high
 
 
 @lru_cache(maxsize=32)
 def _mixes(
     compass: tuple[int, ...], sectors: int
-) -> tuple[tuple[Point, ...], Point, tuple[float, ...], Point]:
-    """Velocities, slowest mix, top speed per heading and a central mix."""
+) -> tuple[tuple[Point, ...], Point, tuple[float, ...], tuple[float, ...], Point]:
+    """Velocities, slowest mix, top and lowest speed per heading, and a central mix."""
     velocities = tuple(_velocity(d, compass[d], sectors) for d in _DEPTHS)
     slowest = _mix_closest((0.0, 0.0), velocities)
-    top = tuple(
-        _top_speed(cos(tau * i / _ANGLE_BINS), sin(tau * i / _ANGLE_BINS), velocities)
+    ranges = [
+        _speed_range(cos(tau * i / _ANGLE_BINS), sin(tau * i / _ANGLE_BINS), velocities)
         for i in range(_ANGLE_BINS)
-    )
+    ]
+    top = tuple(high for _, high in ranges)
+    low = tuple(low for low, _ in ranges)
     middle = (
         sum(v[0] for v in velocities) / 4,
         sum(v[1] for v in velocities) / 4,
     )
-    return velocities, slowest, top, middle
+    return velocities, slowest, top, low, middle
 
 
 def _travel_time(x: float, y: float, top: tuple[float, ...]) -> float:
@@ -182,6 +199,53 @@ def _on_time_copy(
             mx, my = _mix_closest((wx, wy), velocities)
             if hypot(wx - mx, wy - my) < 0.05 and hypot(x, y) < best_length:
                 best, best_length = (x, y), hypot(x, y)
+    return best
+
+
+def _schedule(
+    goal: Point,
+    days: int,
+    slack: int,
+    top: tuple[float, ...],
+    low: tuple[float, ...],
+    danger: Point | None,
+) -> tuple[Point, float] | None:
+    """The copy of goal to head for, and how long to take, to arrive in `days` days.
+
+    When the currents cannot cancel out, each copy of goal on the wrapped ocean
+    can only be reached in a window of days: no sooner than at the fastest mix
+    heading that way, and no later than at the slowest. Arriving early drifts us
+    through the patch before it opens and arriving late misses its start, a day
+    lost for each day off, except that up to `slack` late days cost nothing. A day
+    spent crossing danger on the way costs more, so a trip may also hurry through.
+    """
+    gx, gy = _wrap(goal[0]), _wrap(goal[1])
+    options = []
+    for i in range(-2, 3):
+        for j in range(-2, 3):
+            x, y = gx + i * OCEAN_SIZE, gy + j * OCEAN_SIZE
+            k = round(atan2(y, x) / tau * _ANGLE_BINS) % _ANGLE_BINS
+            if top[k] <= 0:
+                continue
+            distance = hypot(x, y)
+            soonest, latest = distance / top[k], distance / low[k]
+            for trip in {min(max(days, soonest), latest), soonest}:
+                late = max(0.0, days - trip) + max(0.0, trip - days - slack)
+                options.append((late, trip, x, y, distance))
+    options.sort()
+    best, best_cost, exposure = None, inf, {}
+    for late, trip, x, y, distance in options:
+        if late >= best_cost:
+            break  # Danger only adds cost, so nothing later can win.
+        if (x, y) not in exposure:
+            exposure[x, y] = (
+                _length_in_danger(x, y, distance, danger) / distance
+                if danger is not None and distance > 0
+                else 0.0
+            )
+        cost = late + _DANGER_DAY_COST * exposure[x, y] * trip
+        if cost < best_cost:
+            best, best_cost = ((x, y), trip), cost
     return best
 
 
@@ -251,6 +315,35 @@ def _danger_cost(
     return 3 * max(0.0, berth**2 - _distance_sq(danger, x, y))
 
 
+def _length_in_danger(x: float, y: float, distance: float, danger: Point) -> float:
+    """How many km of the straight route from here to (x, y) lie in danger.
+
+    A long route on the wrapped ocean can pass several copies of the danger.
+    """
+    if distance == 0:
+        return 0.0
+    ux, uy = x / distance, y / distance
+    cx, cy = _wrap(danger[0]), _wrap(danger[1])
+    total = 0.0
+    for i in range(
+        ceil((min(0.0, x) - _R - cx) / OCEAN_SIZE),
+        floor((max(0.0, x) + _R - cx) / OCEAN_SIZE) + 1,
+    ):
+        hx = cx + i * OCEAN_SIZE
+        for j in range(
+            ceil((min(0.0, y) - _R - cy) / OCEAN_SIZE),
+            floor((max(0.0, y) + _R - cy) / OCEAN_SIZE) + 1,
+        ):
+            hy = cy + j * OCEAN_SIZE
+            side = hx * uy - hy * ux
+            if abs(side) >= _R:
+                continue
+            along = hx * ux + hy * uy
+            half = (_R * _R - side * side) ** 0.5
+            total += max(0.0, min(distance, along + half) - max(0.0, along - half))
+    return total
+
+
 def _days_inside(vx: float, vy: float, cx: float, cy: float) -> float:
     """Days from now spent within one radius of (cx, cy) while riding (vx, vy)."""
     # Solve |v t - c| = R for t.
@@ -318,6 +411,9 @@ class Player5(Player):
                 self._shifts = [sum(widths[:i]) for i in range(len(widths))]
                 self._masks = [(1 << width) - 1 for width in widths]
                 self._levels = [1 << width for width in widths]
+                # Planning slow trips weeks ahead needs fine headings and a place
+                # for the danger; with less, short corrective hops do better.
+                self._plans = danger_x > 0
                 break
 
     # ------------------------------------------------------------ memory codec
@@ -372,8 +468,7 @@ class Player5(Player):
             s.season in (Season.FALL, Season.WINTER) and s.reproduction_capacity > 0
         )
         if self._widths is None:
-            inside = s.in_breeding_zone if breeding else s.in_feeding_zone
-            return self._simple(s, breeding, inside)
+            return lineage_act(s, self.rng, breeding)
 
         fields = self._load(s.memory)
         fields[s.depth] = 1 + round(s.heading * self._sectors / 360) % self._sectors
@@ -395,8 +490,13 @@ class Player5(Player):
         if breeding and self._short_lived:
             end = s.day_of_year - 1 + self._days_left(s)
             window = (end - s.reproduction_capacity + 1, end)
+        # Breeding needs only a day per offspring, so the nursery can wait for us
+        # a while; every day at food counts.
+        slack = 0
+        if breeding:
+            slack = max(0, window[1] - window[0] + 1 - s.reproduction_capacity - 10)
         mixes = _mixes(headings, self._sectors)
-        depth = self._steer(s.day_of_year, window, center, danger, mixes)
+        depth = self._steer(s.day_of_year, window, center, danger, mixes, slack)
         return self._explore(s, danger, mixes[0]) if depth is None else Action(depth)
 
     def _steer(
@@ -405,9 +505,14 @@ class Player5(Player):
         window: tuple[int, int],
         center: Point,
         danger: Point | None,
-        mixes: tuple[tuple[Point, ...], Point, tuple[float, ...], Point],
+        mixes: tuple,
+        slack: int = 0,
     ) -> Depth | None:
-        velocities, slowest, top, middle = mixes
+        """Today's current toward the patch at center, open for the days in window.
+
+        Arriving up to `slack` days after the window opens costs nothing.
+        """
+        velocities, slowest, top, low, middle = mixes
         speed = hypot(*slowest)
         drift = speed >= _HOLD_DRIFT
         station = self._station(center, danger, slowest if drift else None)
@@ -438,6 +543,21 @@ class Player5(Player):
                     sy + uy * along + slowest[1] * _HORIZON,
                 )
 
+        days_left = (start - day) % 360
+        if not in_season and drift and self._plans:
+            # Already on the patch, and riding it out still leaves the days we need
+            # once it opens: better than any trip around the ocean.
+            on_patch = hypot(*center) <= 0.9 * _R and -lead <= along <= half
+            need = days_left + end - start + 1 - slack
+            if slack and on_patch and (half - along) / speed >= need:
+                ride = (slowest[0] * _HORIZON, slowest[1] * _HORIZON)
+                return self._track(ride, _HORIZON, velocities, danger, berth)
+            # Arriving early would just drift past, so arrive as the season opens.
+            plan = _schedule(goal, days_left, slack, top, low, danger)
+            if plan is not None:
+                copy, trip = plan
+                days = max(1, round(trip))
+                return self._track(copy, days, velocities, danger, berth)
         near = (_wrap(goal[0]), _wrap(goal[1]))
         if hypot(*near) <= _R:
             # Close by: hold around the goal, even when looping around the ocean
@@ -446,9 +566,8 @@ class Player5(Player):
         (gx, gy), time = _fastest_copy(goal, top)
         if time == inf:
             return None
-        days_left = (start - day) % 360
         if not in_season and drift and time < days_left:
-            # Arriving early would just drift past, so arrive as the season opens.
+            # Without a plan, still arrive as the season opens if a mix lands there.
             on_time = _on_time_copy(goal, days_left, velocities, middle)
             if on_time is not None:
                 return self._track(on_time, days_left, velocities, danger, berth)
@@ -680,20 +799,6 @@ class Player5(Player):
                 if days < best_days:
                     best_depth, best_days = depth, days
         return best_depth
-
-    def _simple(self, s: JellyfishSnapshot, breeding: bool, inside: bool) -> Action:
-        """In small-memory games remember the current that last entered the target."""
-        if s.in_predator_zone:
-            return Action(Depth.SURFACE)
-        if inside:
-            if s.depth != Depth.DEEP:
-                s.memory[0] = (breeding << 2) | s.depth
-            return Action(Depth.DEEP)
-        if s.depth == Depth.DEEP:
-            last_target, entry_depth = divmod(s.memory[0], 4)
-            if last_target == breeding:
-                return Action(Depth(entry_depth))
-        return self._explore(s)
 
     def _explore(
         self,
