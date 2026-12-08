@@ -971,9 +971,19 @@ def _read_packed4(raw_memory: bytearray) -> JellyfishMemory:
 
 
 # ------------------------------------------------------------ public interface
-def read_memory(raw_memory: bytearray, chart_predator: bool = False) -> JellyfishMemory:
-    """Decode the raw bytes. Zeroed memory decodes to ``is_initialized=False``."""
-    tier = choose_field_formats(len(raw_memory)).tier
+def read_memory(
+    raw_memory: bytearray,
+    chart_predator: bool = False,
+    memory_size: int | None = None,
+) -> JellyfishMemory:
+    """Decode the raw bytes. Zeroed memory decodes to ``is_initialized=False``.
+
+    ``memory_size`` picks the layout when the buffer is longer than the layout,
+    which is how 16 bytes runs the 8-byte chart.
+    """
+    tier = choose_field_formats(
+        len(raw_memory) if memory_size is None else memory_size
+    ).tier
     if tier == "float":
         layout = _build_struct(FLOAT_FORMATS)
         return _restore_values(layout.unpack_from(raw_memory, 0))
@@ -995,9 +1005,12 @@ def write_memory(
     state: JellyfishMemory,
     rng: random.Random | None = None,
     chart_predator: bool = False,
+    memory_size: int | None = None,
 ) -> None:
     """Encode ``state`` into the raw bytes in place (length never changes)."""
-    tier = choose_field_formats(len(raw_memory)).tier
+    tier = choose_field_formats(
+        len(raw_memory) if memory_size is None else memory_size
+    ).tier
     if tier == "float":
         layout = _build_struct(FLOAT_FORMATS)
         layout.pack_into(raw_memory, 0, *_flatten_values(state))

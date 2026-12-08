@@ -84,7 +84,7 @@ def _resolve_tiny_policy(explicit: str | None, memory_size: int) -> str:
     if explicit is None or explicit.strip().lower() in ("", "auto"):
         return default_policy(memory_size)
     name = explicit.strip().lower()
-    if name not in ("chart", "route", "sweep"):
+    if name not in ("chart", "route", "sweep", "pace", "atlas", "stack", "commute"):
         raise ValueError(f"unknown tiny policy {name!r}")
     return name
 
@@ -110,30 +110,48 @@ class Player3(Player):
         self.tiny_tweak = bool(tiny_tweak)
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
-        # Below 16 bytes the geometric commute only fits at 4 and 8, and only
-        # for Chart. Route, Sweep, and the 1- and 2-byte bearings live in tiny.py.
-        if self.memory_size < 16 and not (
+        # Chart at 4 bytes and up, and the commute at 16 and up, use the mode
+        # machine. Pace, Atlas, Route, Sweep, Stack, and 1-byte Chart do not.
+        mode_machine = self.tiny_policy == "commute" or (
             self.tiny_policy == "chart" and self.memory_size >= 4
-        ):
+        )
+        if not mode_machine:
             from players.group3.tiny import act as tiny_act
 
             return tiny_act(
                 snapshot, self.rng, self.memory_size, self.tiny_policy, self.tiny_tweak
             )
-        if self.memory_size < required_memory_bytes(self.memory_size):
+        return self._machine(snapshot, self.memory_size)
+
+    def _machine(self, snapshot: JellyfishSnapshot, memory_size: int) -> Action:
+        if memory_size < required_memory_bytes(memory_size):
             # Not enough memory for this design: drift slowly, eat and breed.
             return Action(FALLBACK_DEPTH)
 
-        chart_predator = self.tiny_tweak and self.memory_size < 16
+        # The 16-byte pack has no predator center. On the fixed maps it survives
+        # fewer oceans than the 8-byte chart, and that chart fits in 16 bytes.
+        # Run it. The pace gates still catch one heading and a pair of lanes.
+        machine_size = memory_size
+        if self.tiny_policy == "commute" and 16 <= memory_size < 32:
+            machine_size = 8
+        chart_predator = self.tiny_tweak and machine_size < 16
         token = _ACT.set(
-            _ActContext(self.strategies, self.memory_size, self.rng, chart_predator)
+            _ActContext(self.strategies, machine_size, self.rng, chart_predator)
         )
         try:
-            state = read_memory(snapshot.memory, chart_predator=chart_predator)
+            state = read_memory(
+                snapshot.memory,
+                chart_predator=chart_predator,
+                memory_size=machine_size,
+            )
             update_knowledge(state, snapshot)
             chosen_depth = choose_depth(state, snapshot)
             write_memory(
-                snapshot.memory, state, self.rng, chart_predator=chart_predator
+                snapshot.memory,
+                state,
+                self.rng,
+                chart_predator=chart_predator,
+                memory_size=machine_size,
             )
         finally:
             _ACT.reset(token)
@@ -452,25 +470,23 @@ def plan_travel_to(state: JellyfishMemory, destination: Point):
     displacement = navigation.torus_displacement(state.position, destination)
     velocities = current_velocities(state)
     predator = predator_center_offset(state)
-    if _ctx().memory_size < 16:
-        predator_key = (
-            None if predator is None else (round(predator[0]), round(predator[1]))
-        )
-        key = (
-            round(displacement[0]),
-            round(displacement[1]),
-            tuple(state.current_heading_steps),
-            predator_key,
-        )
-        if key in _TRAVEL_PLAN_CACHE:
-            return _TRAVEL_PLAN_CACHE[key]
-        # Plan the rounded inputs so the cache is a pure function of the key.
-        plan = navigation.plan_travel(key[:2], velocities, key[3])
-        if len(_TRAVEL_PLAN_CACHE) > 50000:
-            _TRAVEL_PLAN_CACHE.clear()
-        _TRAVEL_PLAN_CACHE[key] = plan
-        return plan
-    return navigation.plan_travel(displacement, velocities, predator)
+    predator_key = (
+        None if predator is None else (round(predator[0]), round(predator[1]))
+    )
+    key = (
+        round(displacement[0]),
+        round(displacement[1]),
+        tuple(state.current_heading_steps),
+        predator_key,
+    )
+    if key in _TRAVEL_PLAN_CACHE:
+        return _TRAVEL_PLAN_CACHE[key]
+    # Plan the rounded inputs so the cache is a pure function of the key.
+    plan = navigation.plan_travel(key[:2], velocities, key[3])
+    if len(_TRAVEL_PLAN_CACHE) > 50000:
+        _TRAVEL_PLAN_CACHE.clear()
+    _TRAVEL_PLAN_CACHE[key] = plan
+    return plan
 
 
 def predator_center_offset(state: JellyfishMemory) -> Point | None:
@@ -757,6 +773,15 @@ def choose_depth(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> Depth:
     # so a repeating comb or loiter still advances.
     if _ctx().memory_size < 16:
         state.current_day_in_plan = snapshot.age_days
+    # One heading, or two opposite lanes, gives a loiter nothing to cancel.
+    # Pace from the search onward: a comb on those oceans is the same ray.
+    from players.group3.tiny import headings_opposite, headings_parallel, pace_depth
+
+    if headings_parallel(
+        state.current_heading_steps, state.current_heading_known
+    ) or headings_opposite(state.current_heading_steps, state.current_heading_known):
+        clear_plan(state)
+        return pace_depth(snapshot)
     if not stores_movement_plan(_ctx().memory_size):
         rebuild_unpersisted_plan(state, snapshot)
     sprinting = sprint_depth(state, snapshot)
@@ -831,12 +856,15 @@ def handle_travel(
         state.mode = arrival_mode
         clear_plan(state)
         return None
-    
+
     # Re-plan if we just discovered predator and current route crosses it
     predator = state.zones[ZoneIndex.PREDATOR]
-    if (predator.center_known and not state.plan_repeats 
-        and not is_plan_finished(state) 
-        and navigation.plan_total_days(state.plan_days_per_depth) > 0):
+    if (
+        predator.center_known
+        and not state.plan_repeats
+        and not is_plan_finished(state)
+        and navigation.plan_total_days(state.plan_days_per_depth) > 0
+    ):
         pred_offset = predator_center_offset(state)
         if pred_offset is not None:
             velocities = current_velocities(state)
@@ -853,7 +881,7 @@ def handle_travel(
                         )
                         if new_pred_days < current_pred_days:
                             set_plan(state, new_plan, repeats=False)
-    
+
     velocities = current_velocities(state)
     jog = rim_jog_depth(
         state, snapshot, velocities[navigation.depth_fastest(velocities)]
