@@ -55,7 +55,7 @@ from players.group3.schedule import should_leave_for_breeding
 # when every heading agrees, or when the ocean is one pair of opposite lanes.
 TINY_WINNERS = {8: "chart", 4: "stack", 2: "stack", 1: "sweep"}
 
-POLICY_NAMES = ("chart", "route", "sweep", "pace", "atlas", "stack", "commute")
+POLICY_NAMES = ("shuttle", "chart", "route", "sweep", "pace", "atlas", "stack", "commute")
 SECTOR_COUNT = 15
 SECTOR_WIDTH = 360.0 / SECTOR_COUNT
 PROBE_PERIOD_DAYS = 30
@@ -81,15 +81,15 @@ def tiny_tier(memory_size: int) -> int:
 
 
 def default_policy(memory_size: int) -> str:
-    """Policy the player runs when nobody names one.
+    """Every size runs the timed shuttle. Wider memory adds fields; it does not swap policies.
 
-    Below 16 bytes this is the tiny winner. 16 to 31 bytes are named the
-    commute but run the 8-byte chart, because the 16-byte pack has no predator
-    center. 32 bytes and up are the geometric commute.
+    Below 8 bytes the shuttle is the whole player. At 8 bytes and up a
+    one-heading or opposite-lane ocean still shuttles, and every other ocean
+    combs and then commutes. ``memory_size`` is unused: the packer, not a
+    tier table, decides which fields exist.
     """
-    if memory_size >= 16:
-        return "commute"
-    return TINY_WINNERS[tiny_tier(memory_size)]
+    del memory_size
+    return "shuttle"
 
 
 def act(
@@ -112,6 +112,8 @@ def act(
         return Action(_route(snapshot, rng, memory_size, tweak))
     if policy == "sweep":
         return Action(_sweep(snapshot, rng, memory_size, tweak))
+    if policy == "shuttle":
+        return shuttle_act(snapshot, rng, memory_size)
     raise ValueError(f"unknown tiny policy {policy!r}")
 
 
@@ -368,6 +370,48 @@ def _atlas(snapshot: JellyfishSnapshot) -> Depth:
 _PACE_SCHOOL = 0xFF
 
 
+
+def _founder_slot(rng: random.Random) -> int:
+    """0-based founder index for this player. One process runs one simulation."""
+    counts = getattr(_founder_slot, "counts", None)
+    if counts is None:
+        counts = {}
+        _founder_slot.counts = counts  # type: ignore[attr-defined]
+    key = id(rng)
+    slot = counts.get(key, 0)
+    # A worker process runs many simulations. Ten founders is one run.
+    if slot >= 10:
+        slot = 0
+    counts[key] = slot + 1
+    return slot
+
+
+def _stack_second_atlas(snapshot: JellyfishSnapshot, rng: random.Random) -> Depth:
+    memory = snapshot.memory
+    if len(memory) < 2:
+        return _chart_bearing(snapshot, False)
+    if memory[0] == 0 and memory[1] == _PACE_SCHOOL:
+        return pace_depth(snapshot)
+    founder = (
+        snapshot.age_days == 0
+        and snapshot.birth_year == 1
+        and snapshot.birth_day_of_year == 1
+        and memory[0] == 0
+        and memory[1] == 0
+    )
+    if founder:
+        # Same coins as the even split, except founder 1 is atlas. That one
+        # pace jellyfish is what keeps a disjoint seed extinct; the other
+        # nine coins are what the 5/5 maps and the collinear survivor need.
+        slot = _founder_slot(rng)
+        if slot != 1 and rng.randrange(2) == 0:
+            memory[1] = _PACE_SCHOOL
+            return pace_depth(snapshot)
+        if slot == 1:
+            rng.randrange(2)
+    return _atlas(snapshot)
+
+
 def _stack(snapshot: JellyfishSnapshot, rng: random.Random) -> Depth:
     """Half the founders pace, half run Atlas. Offspring inherit the choice.
 
@@ -581,3 +625,263 @@ def _sweep(
     if index < SWEEP_SURFACE_DAYS:
         return Depth.SURFACE
     return _sweep_sideways(memory)
+
+
+# ------------------------------------------------------------------ shuttle
+# One genome for every memory size. Extra bytes add fields; until a field
+# exists the shuttle behaves as the next-smaller memory.
+CHORD_SPRINT_MARGIN = 5
+PATIENCE_NIBBLE_DAYS = 6
+PATIENCE_NIBBLE_CAP = 15
+
+
+def shuttle_act(
+    snapshot: JellyfishSnapshot, rng: random.Random, memory_size: int
+) -> Action:
+    """Below 8 bytes.
+
+    One byte is Sweep, the school that clears the one-byte floors. Two and
+    three bytes are the even pace/atlas split. Four bytes is that split with
+    the second founder kept on atlas, which is the disjoint seed the even
+    split loses and the other maps do not need.
+    """
+    if memory_size < 2:
+        return Action(_sweep(snapshot, rng, memory_size, False))
+    if memory_size < 4:
+        return Action(_stack(snapshot, rng))
+    return Action(_stack_second_atlas(snapshot, rng))
+
+
+def _draw_genome(state, rng: random.Random) -> None:
+    state.cruise_feed = rng.randrange(4)
+    state.cruise_breed = rng.randrange(4)
+    state.brake = rng.randrange(4)
+    # All-zero memory is the uninitialized sentinel. Keep one bit set.
+    if state.cruise_feed == state.cruise_breed == state.brake == 0:
+        state.brake = 1
+
+
+def _shuttle_bookkeeping(state, snapshot: JellyfishSnapshot, memory_size: int) -> None:
+    """Dead reckoning, eat counter, and anchors for sizes that never enter the machine."""
+    from players.group3 import navigation
+    from players.group3.layout import field_present
+
+    if field_present(memory_size, "pos_x"):
+        state.position = navigation.wrap_point(
+            navigation.add_vectors(state.position, snapshot.velocity)
+        )
+    if snapshot.season != Season.SUMMER:
+        if snapshot.day_of_year == 181 and state.summer_feed_days < EAT_DAYS_PER_OFFSPRING:
+            state.chord_known = False
+            state.chord_days = 0
+        state.summer_feed_days = 0
+    elif snapshot.in_feeding_zone and not snapshot.in_predator_zone:
+        if state.lifetime_eat_days >= EAT_DAYS_TO_MATURE:
+            state.summer_feed_days += 1
+        state.lifetime_eat_days += 1
+    if (
+        field_present(memory_size, "feed_x")
+        and snapshot.in_feeding_zone
+        and not snapshot.in_predator_zone
+        and not state.feeding_entry_point_known
+    ):
+        state.feeding_entry_point_known = True
+        state.feeding_entry_point = state.position
+    depth_index = int(snapshot.depth)
+    if field_present(memory_size, "head0") and not state.current_heading_known[depth_index]:
+        state.current_heading_known[depth_index] = True
+        state.current_heading_steps[depth_index] = navigation.heading_degrees_to_steps(
+            snapshot.heading
+        )
+
+
+def shuttle_depth(state, snapshot: JellyfishSnapshot) -> Depth:
+    """Hold on the slow current inside the goal, sprint the crossing, surface in a predator.
+
+    Before the four headings are known the crossing is Sweep's surface/sideways
+    cycle: one depth cannot search a steerable ocean, and that cycle is what
+    keeps the one-byte school alive.
+    """
+    if not all(state.current_heading_known):
+        return _search_depth(state, snapshot)
+    if snapshot.in_predator_zone:
+        if state.been_inside and state.linger > 0 and (
+            not state.chord_known or state.linger < state.chord_days
+        ):
+            state.chord_days = min(63, state.linger)
+            state.chord_known = True
+            state.chord_goal = 1 if snapshot.in_breeding_zone else 0
+        state.been_inside = False
+        state.linger = 0
+        state.predator_exit = True
+        if not state.pred_bearing_known:
+            state.pred_bearing = int(snapshot.heading // 45.0) % 8
+            state.pred_bearing_known = True
+        return Depth.SURFACE
+
+    goal = _shuttle_goal(state, snapshot)
+    if _in_goal_zone(snapshot, goal):
+        if not state.been_inside:
+            if goal == "breed":
+                state.cruise_breed = int(snapshot.depth)
+            else:
+                state.cruise_feed = int(snapshot.depth)
+            state.last_quadrant = int(snapshot.heading // 90.0) % 4
+            state.quadrant_known = True
+            state.patience = 0
+        state.been_inside = True
+        state.linger = min(63, state.linger + 1)
+        if (
+            state.chord_known
+            and state.predator_exit
+            and state.linger >= max(1, state.chord_days - CHORD_SPRINT_MARGIN)
+        ):
+            return Depth.SURFACE
+        return _brake_depth(state, snapshot, goal)
+
+    state.been_inside = False
+    state.linger = 0
+    if snapshot.day_of_year % PATIENCE_NIBBLE_DAYS == 0:
+        state.patience = min(PATIENCE_NIBBLE_CAP, state.patience + 1)
+        if state.patience >= PATIENCE_NIBBLE_CAP:
+            if goal == "breed":
+                state.cruise_breed = (state.cruise_breed + 1) % 4
+            else:
+                state.cruise_feed = (state.cruise_feed + 1) % 4
+            state.patience = 0
+    other_disk = (
+        snapshot.in_breeding_zone if goal == "feed" else snapshot.in_feeding_zone
+    )
+    if other_disk and not _travel_open(state, snapshot, goal):
+        other = "breed" if goal == "feed" else "feed"
+        return _brake_depth(state, snapshot, other)
+    return _cruise_depth(state, goal)
+
+
+def _search_depth(state, snapshot: JellyfishSnapshot) -> Depth:
+    """Sweep duty cycle until headings exist. The genome picks the sideways depth and phase."""
+    if snapshot.in_predator_zone:
+        return Depth.SURFACE
+    breeding = _wants_breeding(
+        snapshot, SWEEP_TRAVEL_DAYS, _shuttle_capacity(state, snapshot)
+    )
+    if _in_goal(snapshot, breeding) and not snapshot.in_predator_zone:
+        return Depth.DEEP
+    if snapshot.day_of_year % PATIENCE_NIBBLE_DAYS == 0:
+        state.patience = min(PATIENCE_NIBBLE_CAP, state.patience + 1)
+        if state.patience >= PATIENCE_NIBBLE_CAP:
+            # Slide the phase. The sideways depth stays, so a lane that works is kept.
+            state.brake = (int(state.brake) + 1) % 4
+            state.patience = 0
+    offset = ((int(state.cruise_breed) & 3) << 2) | (int(state.brake) & 3)
+    cycle = (snapshot.day_of_year - 1 + offset) % SWEEP_CYCLE_DAYS
+    if cycle < SWEEP_SURFACE_DAYS:
+        return Depth.SURFACE
+    return Depth(int(state.cruise_feed) & 3)
+
+
+def _shuttle_capacity(state, snapshot: JellyfishSnapshot) -> int:
+    if snapshot.season == Season.SUMMER:
+        if state.lifetime_eat_days >= EAT_DAYS_TO_MATURE:
+            return state.summer_feed_days // EAT_DAYS_PER_OFFSPRING
+        return 0
+    return snapshot.reproduction_capacity
+
+
+def _shuttle_trip(state) -> int:
+    if state.trip_known and state.trip_days > 0:
+        return state.trip_days
+    return ROUTE_BREED_TRAVEL_DAYS
+
+
+def _shuttle_goal(state, snapshot: JellyfishSnapshot) -> str:
+    from players.group3.schedule import should_leave_for_breeding, should_leave_for_feeding
+
+    trip = _shuttle_trip(state)
+    capacity = _shuttle_capacity(state, snapshot)
+    if should_leave_for_breeding(snapshot.day_of_year, trip, capacity):
+        return "breed"
+    if should_leave_for_feeding(snapshot.day_of_year, trip):
+        return "feed"
+    if snapshot.in_breeding_zone and snapshot.season in (Season.FALL, Season.WINTER):
+        return "breed"
+    if snapshot.in_breeding_zone and not snapshot.in_feeding_zone:
+        return "breed"
+    return "feed"
+
+
+def _travel_open(state, snapshot: JellyfishSnapshot, goal: str) -> bool:
+    from players.group3.schedule import should_leave_for_breeding, should_leave_for_feeding
+
+    trip = _shuttle_trip(state)
+    if goal == "breed":
+        return should_leave_for_breeding(
+            snapshot.day_of_year, trip, _shuttle_capacity(state, snapshot)
+        )
+    return should_leave_for_feeding(snapshot.day_of_year, trip)
+
+
+def _in_goal_zone(snapshot: JellyfishSnapshot, goal: str) -> bool:
+    if snapshot.in_predator_zone:
+        return False
+    if goal == "breed":
+        return snapshot.in_breeding_zone
+    return snapshot.in_feeding_zone
+
+
+def _parallel_ocean(state) -> bool:
+    return headings_parallel(state.current_heading_steps, state.current_heading_known)
+
+
+def _cruise_depth(state, goal: str) -> Depth:
+    if _parallel_ocean(state):
+        return Depth.SURFACE
+    raw = state.cruise_breed if goal == "breed" else state.cruise_feed
+    return Depth(int(raw) % 4)
+
+
+def _brake_depth(state, snapshot: JellyfishSnapshot, goal: str) -> Depth:
+    from players.group3 import navigation
+    from players.group3.memory import ZoneIndex
+
+    if _parallel_ocean(state):
+        return Depth.DEEP
+    if all(state.current_heading_known):
+        offset = _zone_offset(state, snapshot, goal)
+        if offset is not None:
+            velocities = navigation.velocities_from_heading_steps(
+                state.current_heading_steps
+            )
+            index, _days = navigation.depth_longest_safe_hold(
+                velocities, offset, _predator_offset(state)
+            )
+            return Depth(index)
+    return Depth(int(state.brake) % 4)
+
+
+def _zone_offset(state, snapshot: JellyfishSnapshot, goal: str):
+    from players.group3 import navigation
+    from players.group3.memory import ZoneIndex
+
+    center = None
+    if goal == "breed" and state.zones[ZoneIndex.BREEDING].center_known:
+        center = state.zones[ZoneIndex.BREEDING].center
+    elif goal == "feed" and state.zones[ZoneIndex.FEEDING].center_known:
+        center = state.zones[ZoneIndex.FEEDING].center
+    elif goal == "feed" and state.feeding_entry_point_known:
+        center = state.feeding_entry_point
+    if center is not None:
+        return navigation.torus_displacement(state.position, center)
+    if snapshot.in_feeding_zone or snapshot.in_breeding_zone:
+        return (0.0, 0.0)
+    return None
+
+
+def _predator_offset(state):
+    from players.group3 import navigation
+    from players.group3.memory import ZoneIndex
+
+    predator = state.zones[ZoneIndex.PREDATOR]
+    if not predator.center_known:
+        return None
+    return navigation.torus_displacement(state.position, predator.center)

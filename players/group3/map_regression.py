@@ -69,15 +69,65 @@ FIELDS = (
 )
 
 
-def map_paths() -> list[Path]:
+def map_paths(include_slow_lane: bool = True) -> list[Path]:
     """Every shared layout the regression scores, in a stable order."""
     found: list[Path] = []
     for folder in MAP_FOLDERS:
         found.extend(sorted((_ROOT / folder).glob("*.json")))
     slow = _ROOT / "maps" / "slow_lane.json"
-    if slow.is_file():
+    if include_slow_lane and slow.is_file():
         found.append(slow)
     return found
+
+
+def _default_workers() -> int:
+    affinity = getattr(os, "sched_getaffinity", None)
+    if affinity is not None:
+        return len(affinity(0))
+    return os.cpu_count() or 4
+
+
+# Alive counts from maps_20261207_232413.csv (shipped, slow_lane excluded).
+_SCREEN_TOTAL = {1: 25, 2: 27, 4: 27, 8: 32, 16: 32, 1024: 35}
+_SCREEN_MAPS = {
+    1: {
+        "classic.json": 1,
+        "classic_collinear.json": 0,
+        "classic_collinear_disjoint.json": 1,
+        "group7_birth_lanes.json": 5,
+        "heavy_overlap.json": 4,
+        "opposed_currents.json": 5,
+        "sheltered.json": 5,
+        "top_right.json": 4,
+        "wraparound.json": 0,
+    },
+    2: {
+        "classic.json": 1,
+        "classic_collinear.json": 1,
+        "classic_collinear_disjoint.json": 0,
+        "group7_birth_lanes.json": 5,
+        "heavy_overlap.json": 5,
+        "opposed_currents.json": 5,
+        "sheltered.json": 5,
+        "top_right.json": 5,
+        "wraparound.json": 0,
+    },
+    8: {
+        "classic.json": 5,
+        "classic_collinear.json": 0,
+        "classic_collinear_disjoint.json": 0,
+        "group7_birth_lanes.json": 5,
+        "heavy_overlap.json": 5,
+        "opposed_currents.json": 5,
+        "sheltered.json": 5,
+        "top_right.json": 5,
+        "wraparound.json": 2,
+    },
+}
+_SCREEN_MAPS[4] = dict(_SCREEN_MAPS[2])
+_SCREEN_MAPS[16] = dict(_SCREEN_MAPS[8])
+_SCREEN_MAPS[1024] = dict(_SCREEN_MAPS[8])
+_SCREEN_MAPS[1024]["wraparound.json"] = 5
 
 
 def candidates_for(memory: int) -> list[str]:
@@ -92,7 +142,7 @@ def candidates_for(memory: int) -> list[str]:
 
 
 def _run_one(job: tuple) -> dict:
-    map_path, candidate, memory, seed = job
+    map_path, candidate, memory, seed = job[:4]
     label = Path(map_path).relative_to(_ROOT).as_posix()
     try:
         layout = MapArgs.read(Path(map_path))
@@ -125,7 +175,13 @@ def _run_one(job: tuple) -> dict:
             GroupStats(initial=10),
         )
         engine = Engine(ocean, [group], config, starts)
-        engine.run()
+        stop_at_cap = len(job) > 4 and bool(job[4])
+        if stop_at_cap:
+            cap = config.max_population
+            while not engine.finished and group.population < cap:
+                engine.step()
+        else:
+            engine.run()
         stats = group.stats.to_dict()
         return {
             "map": label,
@@ -220,26 +276,172 @@ def summarize(rows: list[dict]) -> None:
         )
 
 
+def _alive_by_map(rows: list[dict], memory: int) -> dict[str, tuple[int, int]]:
+    counts: dict[str, list[int]] = {}
+    for row in rows:
+        if row["memory_bytes"] != memory or row["candidate"] != "shipped":
+            continue
+        name = Path(row["map"]).name
+        alive, total = counts.get(name, [0, 0])
+        counts[name] = [alive + int(_alive(row)), total + 1]
+    return {name: (pair[0], pair[1]) for name, pair in counts.items()}
+
+
+def _alive_total(rows: list[dict], memory: int) -> int:
+    return sum(alive for alive, _total in _alive_by_map(rows, memory).values())
+
+
+def _previous_alive(path: Path, memory: int) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    with path.open(newline="") as handle:
+        for row in csv.DictReader(handle):
+            if int(row["memory_bytes"]) != memory or row["candidate"] != "shipped":
+                continue
+            if row["error"] or row["extinct_day"] or int(row["final_population"] or 0) <= 0:
+                continue
+            name = Path(row["map"]).name
+            counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def _gate(rows: list[dict], memories: list[int], previous: Path | None) -> bool:
+    """True when this run clears the screenshot floors for the memories it scored."""
+    present = set(memories)
+    problems: list[str] = []
+
+    def per_map(memory: int) -> dict[str, int]:
+        return {name: alive for name, (alive, _total) in _alive_by_map(rows, memory).items()}
+
+    def require_maps(memory: int, floors: dict[str, int]) -> None:
+        got = per_map(memory)
+        for name, floor in floors.items():
+            if got.get(name, 0) < floor:
+                problems.append(f"{memory}B {name} {got.get(name, 0)}/5 < {floor}/5")
+
+    def require_monotone(larger: int, smaller: int) -> None:
+        big, small = per_map(larger), per_map(smaller)
+        for name, alive in small.items():
+            if big.get(name, 0) < alive:
+                problems.append(
+                    f"{larger}B {name} {big.get(name, 0)}/5 < {smaller}B {alive}/5"
+                )
+
+    if {1, 2, 3, 4} <= present:
+        require_maps(1, _SCREEN_MAPS[1])
+        require_maps(2, _SCREEN_MAPS[2])
+        require_monotone(3, 2)
+        if _alive_total(rows, 4) <= _alive_total(rows, 2):
+            problems.append(
+                f"4B total {_alive_total(rows, 4)} does not beat 2B {_alive_total(rows, 2)}"
+            )
+    if 8 in present and 16 in present:
+        if _alive_total(rows, 8) < _SCREEN_TOTAL[8]:
+            problems.append(f"8B total {_alive_total(rows, 8)} < 32")
+        if _alive_total(rows, 16) < _SCREEN_TOTAL[16]:
+            problems.append(f"16B total {_alive_total(rows, 16)} < 32")
+        require_monotone(16, 8)
+        for name in ("heavy_overlap.json", "group7_birth_lanes.json"):
+            for memory in (8, 16, 1024):
+                if memory not in present:
+                    continue
+                got = per_map(memory).get(name, 0)
+                if got < 5:
+                    problems.append(f"{memory}B {name} {got}/5")
+        if 1024 in present:
+            if _alive_total(rows, 1024) < _SCREEN_TOTAL[1024]:
+                problems.append(f"1024B total {_alive_total(rows, 1024)} < 35")
+            require_monotone(1024, 16)
+        if previous is not None:
+            earlier = _previous_alive(previous, 4)
+            got = per_map(8)
+            for name in ("classic_collinear.json", "classic_collinear_disjoint.json"):
+                if got.get(name, 0) < earlier.get(name, 0):
+                    problems.append(
+                        f"8B {name} {got.get(name, 0)}/5 < 4B {earlier.get(name, 0)}/5"
+                    )
+    if 32 in present and 8 not in present:
+        if _alive_total(rows, 32) < _SCREEN_TOTAL[1024]:
+            problems.append(f"32B total {_alive_total(rows, 32)} < 35")
+        if previous is not None:
+            earlier = _previous_alive(previous, 16)
+            got = per_map(32)
+            for name, alive in earlier.items():
+                if got.get(name, 0) < alive:
+                    problems.append(
+                        f"32B {name} {got.get(name, 0)}/5 < 16B {alive}/5"
+                    )
+        if 64 in present:
+            require_monotone(64, 32)
+        if 1024 in present and 64 in present:
+            require_monotone(1024, 64)
+        for name in ("classic_collinear.json", "classic_collinear_disjoint.json"):
+            print(f"  {name}")
+            for memory in memories:
+                seeds = [
+                    f"s{row['seed']}={'alive' if _alive(row) else 'dead'}"
+                    for row in rows
+                    if row["memory_bytes"] == memory
+                    and row["candidate"] == "shipped"
+                    and Path(row["map"]).name == name
+                ]
+                print(f"    {memory}B {' '.join(seeds)}")
+
+    for memory in memories:
+        alive_rows = [
+            row
+            for row in rows
+            if row["memory_bytes"] == memory
+            and row["candidate"] == "shipped"
+            and _alive(row)
+            and row["day_reached_10J"]
+        ]
+        day = statistics.median(row["day_reached_10J"] for row in alive_rows) if alive_rows else None
+        print(
+            f"gate {memory}B alive {_alive_total(rows, memory)} "
+            f"median day-to-100 {day}"
+        )
+    if problems:
+        print("FAIL")
+        for problem in problems:
+            print(f"  {problem}")
+        return False
+    print("PASS")
+    return True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--memories", nargs="+", type=int, default=list(MEMORIES))
     parser.add_argument("--seeds", nargs="+", type=int, default=list(SEEDS))
     parser.add_argument("--candidates", nargs="+", default=None)
+    parser.add_argument("--preset", choices=("official",), default=None)
+    parser.add_argument("--stop-at-cap", action="store_true")
+    parser.add_argument("--baseline", default=None)
+    parser.add_argument(
+        "--previous",
+        default=None,
+        help="earlier gate CSV, for the monotone check against the size below",
+    )
     parser.add_argument(
         "--workers",
         type=int,
-        default=os.cpu_count() or 4,
-        help="process pool size (default: CPU count)",
+        default=_default_workers(),
+        help="process pool size (default: sched affinity)",
     )
     args = parser.parse_args()
-    paths = map_paths()
+    if args.preset == "official":
+        if args.candidates is None:
+            args.candidates = ["shipped"]
+    paths = map_paths(include_slow_lane=args.preset != "official")
     jobs = []
     for memory in args.memories:
         names = args.candidates or candidates_for(memory)
         for candidate in names:
             for path in paths:
                 for seed in args.seeds:
-                    jobs.append((str(path), candidate, memory, seed))
+                    jobs.append(
+                        (str(path), candidate, memory, seed, args.stop_at_cap)
+                    )
     # Longest memories first. A 1024-byte commute that lives the full 3600
     # days should already be running while a 1-byte sweep finishes.
     jobs.sort(key=lambda job: (-job[2], job[0], job[1], job[3]))
@@ -251,9 +453,14 @@ def main() -> None:
     rows: list[dict] = []
     started = time.monotonic()
     done_count = 0
+    deaths: dict[int, int] = {}
+    shipped_jobs = sum(1 for job in jobs if job[1] == "shipped")
+    per_memory = max(1, shipped_jobs // max(1, len(set(args.memories))))
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        futures = [pool.submit(_run_one, job) for job in jobs]
-        for done in as_completed(futures):
+        future_jobs = {pool.submit(_run_one, job): job for job in jobs}
+        for done in as_completed(future_jobs):
+            if done.cancelled():
+                continue
             row = done.result()
             rows.append(row)
             done_count += 1
@@ -264,6 +471,24 @@ def main() -> None:
                 f"extinct {row['extinct_day']}",
                 flush=True,
             )
+            memory = row["memory_bytes"]
+            floor = _SCREEN_TOTAL.get(memory)
+            if (
+                args.baseline
+                and row["candidate"] == "shipped"
+                and floor is not None
+                and not _alive(row)
+            ):
+                deaths[memory] = deaths.get(memory, 0) + 1
+                if deaths[memory] > per_memory - floor:
+                    print(
+                        f"fail-fast {memory}B deaths {deaths[memory]} "
+                        f"exceed {per_memory - floor}",
+                        flush=True,
+                    )
+                    for pending, job in future_jobs.items():
+                        if job[2] == memory and not pending.done():
+                            pending.cancel()
     print(f"elapsed {time.monotonic() - started:.0f}s", flush=True)
     RESULTS.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -274,6 +499,10 @@ def main() -> None:
         writer.writerows(rows)
     print(path)
     summarize(rows)
+    if args.baseline:
+        previous = Path(args.previous) if args.previous else None
+        if not _gate(rows, list(args.memories), previous):
+            sys.exit(1)
 
 
 if __name__ == "__main__":

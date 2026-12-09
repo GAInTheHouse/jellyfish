@@ -84,7 +84,16 @@ def _resolve_tiny_policy(explicit: str | None, memory_size: int) -> str:
     if explicit is None or explicit.strip().lower() in ("", "auto"):
         return default_policy(memory_size)
     name = explicit.strip().lower()
-    if name not in ("chart", "route", "sweep", "pace", "atlas", "stack", "commute"):
+    if name not in (
+        "shuttle",
+        "chart",
+        "route",
+        "sweep",
+        "pace",
+        "atlas",
+        "stack",
+        "commute",
+    ):
         raise ValueError(f"unknown tiny policy {name!r}")
     return name
 
@@ -110,9 +119,14 @@ class Player3(Player):
         self.tiny_tweak = bool(tiny_tweak)
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
-        # Chart at 4 bytes and up, and the commute at 16 and up, use the mode
-        # machine. Pace, Atlas, Route, Sweep, Stack, and 1-byte Chart do not.
-        mode_machine = self.tiny_policy == "commute" or (
+        # The shuttle is the whole player until headings and a position fit.
+        # After that, one-heading and opposite-lane oceans still shuttle
+        # (see choose_depth) and every other ocean uses the mode machine.
+        if self.tiny_policy == "shuttle" and self.memory_size < 8:
+            from players.group3.tiny import shuttle_act
+
+            return shuttle_act(snapshot, self.rng, self.memory_size)
+        mode_machine = self.tiny_policy in ("shuttle", "commute") or (
             self.tiny_policy == "chart" and self.memory_size >= 4
         )
         if not mode_machine:
@@ -128,13 +142,8 @@ class Player3(Player):
             # Not enough memory for this design: drift slowly, eat and breed.
             return Action(FALLBACK_DEPTH)
 
-        # The 16-byte pack has no predator center. On the fixed maps it survives
-        # fewer oceans than the 8-byte chart, and that chart fits in 16 bytes.
-        # Run it. The pace gates still catch one heading and a pair of lanes.
         machine_size = memory_size
-        if self.tiny_policy == "commute" and 16 <= memory_size < 32:
-            machine_size = 8
-        chart_predator = self.tiny_tweak and machine_size < 16
+        chart_predator = False
         token = _ACT.set(
             _ActContext(self.strategies, machine_size, self.rng, chart_predator)
         )
@@ -202,8 +211,8 @@ def initialize_original(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> 
     state.is_initialized = True
     state.mode = Mode.DISCOVER_CURRENTS
     state.position = START_POSITION
-    # One draw per original, and only when the byte will still be there tomorrow.
-    if _ctx().strategies.stagger and stores_salt(_ctx().memory_size):
+    # One draw per original, once the salt byte exists. Offspring inherit it.
+    if stores_salt(_ctx().memory_size):
         state.salt = _ctx().rng.randrange(256)
     remember_zone_membership(state, snapshot)
 
@@ -218,9 +227,15 @@ def initialize_newborn(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> N
     clear_plan(state)
     state.lifetime_eat_days = 0
     state.summer_feed_days = 0
-    # Tiny Chart keeps breeding at the birth origin. Rebase the inherited map
-    # into that frame. Larger layouts stay in the ancestor's frame.
-    if _ctx().memory_size < 16:
+    state.patience = 0
+    state.linger = 0
+    state.been_inside = False
+    state.current_day_in_plan = 0
+    # Rebase until the breeding anchor fits. After that the child is born at
+    # the parent's position, so the parent's coordinates are already its frame.
+    from players.group3.layout import field_present
+
+    if not field_present(_ctx().memory_size, "breed_known"):
         if state.feeding_entry_point_known:
             state.feeding_entry_point = navigation.wrap_point(
                 navigation.torus_displacement(state.position, state.feeding_entry_point)
@@ -252,8 +267,9 @@ def record_feeding_entry_point(
     state: JellyfishMemory, snapshot: JellyfishSnapshot
 ) -> None:
     """Remember the first spot known to be inside the feeding zone."""
-    # 4-byte Chart has no anchor bits. The predator tweak spends them too.
-    if _ctx().memory_size < 8 or _ctx().chart_predator:
+    from players.group3.layout import field_present
+
+    if not field_present(_ctx().memory_size, "feed_x"):
         return
     if snapshot.in_feeding_zone and not state.feeding_entry_point_known:
         state.feeding_entry_point_known = True
@@ -276,9 +292,10 @@ def record_zone_border_crossings(
     state: JellyfishMemory, snapshot: JellyfishSnapshot
 ) -> None:
     """Detect entering / exiting each zone and try to pin down its center."""
-    # Below 16 bytes a border sample does not fit, so the center would be
-    # forgotten tomorrow. Keep yesterday's membership and skip the solve.
-    if _ctx().memory_size < 16:
+    # A border sample that does not fit would be forgotten tomorrow.
+    from players.group3.layout import field_present
+
+    if not field_present(_ctx().memory_size, "border1_x"):
         for zone_index, is_inside in sensed_zone_membership(snapshot).items():
             state.zones[zone_index].was_inside_yesterday = is_inside
         return
@@ -357,6 +374,8 @@ def review_zone_knowledge(state: JellyfishMemory, snapshot: JellyfishSnapshot) -
         zone = state.zones[zone_index]
         if zone.center_known:
             discard_center_if_contradicted(zone, state.position, is_inside)
+            if not zone.center_known:
+                state.disagree = min(255, state.disagree + 1)
         elif is_inside:
             remember_interior_point(zone, state.position)
 
@@ -512,7 +531,7 @@ def begin_comb_search(state: JellyfishMemory) -> None:
     state.mode = Mode.COMB_SEARCH
     strategies = _ctx().strategies
     velocities = current_velocities(state)
-    if strategies.stagger and state.salt % 16 != 0:
+    if stores_salt(_ctx().memory_size) and state.salt % 16 != 0:
         set_plan(
             state, navigation.plan_comb_prelude(velocities, state.salt), repeats=False
         )
@@ -522,7 +541,7 @@ def begin_comb_search(state: JellyfishMemory) -> None:
             navigation.plan_comb(
                 velocities,
                 salt=state.salt,
-                stagger=strategies.stagger,
+                stagger=stores_salt(_ctx().memory_size),
                 use_solver=strategies.linalg,
             ),
             repeats=True,
@@ -707,7 +726,7 @@ def rebuild_unpersisted_plan(
     strategies = _ctx().strategies
     velocities = current_velocities(state)
     if state.mode == Mode.COMB_SEARCH:
-        if strategies.stagger and not state.plan_repeats:
+        if stores_salt(_ctx().memory_size) and not state.plan_repeats:
             prelude = navigation.plan_comb_prelude(velocities, state.salt)
             prelude_days = navigation.plan_total_days(prelude)
             if prelude_days == 0 or state.current_day_in_plan >= prelude_days:
@@ -719,7 +738,7 @@ def rebuild_unpersisted_plan(
         comb = navigation.plan_comb(
             velocities,
             salt=state.salt,
-            stagger=strategies.stagger,
+            stagger=stores_salt(_ctx().memory_size),
             use_solver=strategies.linalg,
         )
         _install_plan(state, comb, True, reset_day=False)
@@ -769,19 +788,21 @@ def _install_station_plan(
 
 
 def choose_depth(state: JellyfishMemory, snapshot: JellyfishSnapshot) -> Depth:
-    # 8- and 4-byte Chart do not store the plan cursor. Age is a shared clock,
-    # so a repeating comb or loiter still advances.
-    if _ctx().memory_size < 16:
-        state.current_day_in_plan = snapshot.age_days
-    # One heading, or two opposite lanes, gives a loiter nothing to cancel.
-    # Pace from the search onward: a comb on those oceans is the same ray.
-    from players.group3.tiny import headings_opposite, headings_parallel, pace_depth
+    # Without a stored plan cursor, age is the shared clock for a repeating comb.
+    from players.group3.layout import field_present
 
-    if headings_parallel(
+    if not field_present(_ctx().memory_size, "plan_cursor"):
+        state.current_day_in_plan = snapshot.age_days
+    # A shared heading or a pair of opposite lanes cannot steer a loiter.
+    # The shuttle uses whatever fields fit; the comb still runs otherwise.
+    ocean = navigation.classify_currents(
         state.current_heading_steps, state.current_heading_known
-    ) or headings_opposite(state.current_heading_steps, state.current_heading_known):
+    )
+    if ocean in ("one", "opposite"):
+        from players.group3.tiny import shuttle_depth
+
         clear_plan(state)
-        return pace_depth(snapshot)
+        return shuttle_depth(state, snapshot)
     if not stores_movement_plan(_ctx().memory_size):
         rebuild_unpersisted_plan(state, snapshot)
     sprinting = sprint_depth(state, snapshot)
@@ -818,7 +839,7 @@ def handle_comb_search(
     if navigation.plan_total_days(state.plan_days_per_depth) == 0:
         begin_comb_search(state)
     # The salted prelude is a one-shot leg; the comb itself repeats.
-    if _ctx().strategies.stagger and not state.plan_repeats and is_plan_finished(state):
+    if stores_salt(_ctx().memory_size) and not state.plan_repeats and is_plan_finished(state):
         set_plan(
             state,
             navigation.plan_comb(
