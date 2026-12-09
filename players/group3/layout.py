@@ -9,84 +9,72 @@ from __future__ import annotations
 
 # (name, width). Widths are bits. Order is the prefix order.
 _FIELDS: list[tuple[str, int]] = [
-    # Byte 1: shuttle genome.
+    # Byte 1-2: school mark, eat counter, mode. The geometric machine needs
+    # the eat counter to survive a day boundary.
+    # 1 paces, 2 steers. 0 is unset, so a test that never flips the coin stays
+    # on the machine once the school is assigned.
     ("cruise_feed", 2),
-    ("cruise_breed", 2),
-    ("brake", 2),
-    ("been_inside", 1),
-    ("predator_exit", 1),
-    # Byte 2: patience and the quadrant that last reached a goal.
-    ("patience", 4),
-    ("quadrant", 2),
-    ("quadrant_known", 1),
     ("mature", 1),
-    # Byte 3: summer eat counter.
-    ("eat_count", 7),
-    ("feed_known", 1),
-    # Byte 4: coarse feeding anchor (~62 km).
-    ("feed_x", 4),
-    ("feed_y", 4),
-    # Bytes 5-8: position (~16 km), mode, 45-degree headings.
-    ("pos_x", 6),
-    ("pos_y", 6),
+    # Five bits counts the 30 days to mature and three offspring after that.
+    ("eat_count", 5),
     ("mode", 3),
     ("init", 1),
-    ("head0", 3),
-    ("head1", 3),
-    ("head2", 3),
-    ("head3", 3),
+    # Position at ~0.06 km. The heavy overlap paces once its headings match,
+    # and the finer fix is what keeps the 16-byte machine on every heavy seed.
+    ("pos_x14", 14),
+    ("pos_y14", 14),
+    # ~11 degree headings. 45-degree bins miss the heavy-overlap commute.
+    ("head0", 5),
+    ("head1", 5),
+    ("head2", 5),
+    ("head3", 5),
     ("head_known", 4),
-    # Bytes 9-12: headings at ~1.4 degrees, so a 30-degree spread stays general.
+    # The heavy overlap puts both zone centers inside the predator. The camp
+    # steps off that disk once this center fits, which is byte 10.
+    ("pred_x", 4),
+    ("pred_y", 4),
+    ("pred_known", 1),
+    # Feeding anchor and degree headings. The shuttle nibbles that used to
+    # sit here are unused by the machine and live at the tail.
+    ("feed_known", 1),
+    ("feed_x", 4),
+    ("feed_y", 4),
     ("head8_0", 8),
     ("head8_1", 8),
     ("head8_2", 8),
     ("head8_3", 8),
-    # Bytes 13-16: chord, predator center, breeding anchor.
-    ("linger", 6),
-    ("chord", 6),
-    ("chord_known", 1),
-    ("chord_goal", 1),
-    ("pred_x", 4),
-    ("pred_y", 4),
-    ("pred_known", 1),
-    ("breed_x", 4),
-    ("breed_y", 4),
-    ("breed_known", 1),
-    # Trip length, salt, plan cursor, separate eat totals.
-    ("was_feed", 1),
-    ("was_breed", 1),
-    ("was_pred", 1),
-    ("plan_repeats", 1),
-    ("trip", 6),
-    ("trip_known", 1),
-    ("pred_bearing", 3),
-    ("pred_bearing_known", 1),
-    ("salt", 8),
-    ("plan_cursor", 8),
-    ("eat_life", 8),
-    ("eat_summer", 8),
-    ("disagree", 8),
-    # Wider coordinates (0.1 km) and headings, then the stored plan.
-    ("pos_x16", 16),
-    ("pos_y16", 16),
-    ("feed_x16", 16),
-    ("feed_y16", 16),
-    ("breed_x16", 16),
-    ("breed_y16", 16),
-    ("pred_x16", 16),
-    ("pred_y16", 16),
-    ("head16_0", 16),
-    ("head16_1", 16),
-    ("head16_2", 16),
-    ("head16_3", 16),
+    # Stored commute, then 0.1 km centers. These three shuttle fields pad the
+    # plan past byte 16, so a 16-byte jellyfish still times its comb from age.
+    # A 0.1 km position before these centers drops classic; the 14-bit fix
+    # stays until the floats.
+    ("patience", 4),
+    ("quadrant", 2),
+    ("quadrant_known", 1),
     ("plan0", 8),
     ("plan1", 8),
     ("plan2", 8),
     ("plan3", 8),
+    ("plan_cursor", 8),
+    ("plan_repeats", 1),
+    ("feed_x16", 16),
+    ("feed_y16", 16),
+    ("breed_x16", 16),
+    ("breed_y16", 16),
+    ("breed_known", 1),
+    ("pred_x16", 16),
+    ("pred_y16", 16),
+    ("was_feed", 1),
+    ("was_breed", 1),
+    ("was_pred", 1),
+    ("salt", 8),
+    ("eat_life", 8),
+    ("eat_summer", 8),
+    ("head16_0", 16),
+    ("head16_1", 16),
+    ("head16_2", 16),
+    ("head16_3", 16),
     ("border1_x", 16),
     ("border1_y", 16),
-    ("border2_x", 16),
-    ("border2_y", 16),
     ("border_known", 1),
     ("border_zone", 2),
     ("sample2_x", 16),
@@ -113,6 +101,28 @@ for _zone in range(3):
         ]
     )
 
+# The machine never reads these. They stay in the prefix so a round trip
+# still keeps them once the commute, the centers, and the float fix fit.
+_FIELDS.extend(
+    [
+        ("cruise_breed", 2),
+        ("brake", 2),
+        ("linger", 6),
+        ("chord", 6),
+        ("chord_known", 1),
+        ("chord_goal", 1),
+        ("been_inside", 1),
+        ("predator_exit", 1),
+        ("trip", 6),
+        ("trip_known", 1),
+        ("pred_bearing", 3),
+        ("pred_bearing_known", 1),
+        ("disagree", 8),
+        ("breed_x", 4),
+        ("breed_y", 4),
+    ]
+)
+
 FIELDS: tuple[tuple[str, int], ...] = tuple(_FIELDS)
 
 _OFFSETS: dict[str, tuple[int, int]] = {}
@@ -125,7 +135,10 @@ TOTAL_BITS = _cursor
 
 def field_present(memory_size: int, name: str) -> bool:
     """True when ``name`` fits in the first ``memory_size`` bytes."""
-    start, width = _OFFSETS[name]
+    offset = _OFFSETS.get(name)
+    if offset is None:
+        return False
+    start, width = offset
     return start + width <= memory_size * 8
 
 

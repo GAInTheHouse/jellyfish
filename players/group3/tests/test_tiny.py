@@ -431,8 +431,8 @@ def test_eight_and_four_byte_chart_round_trip():
     assert restored.is_initialized
     assert restored.mode == Mode.AT_FEEDING
     assert restored.position == (0.0, 0.0)
-    assert restored.feeding_entry_point_known
-    assert restored.feeding_entry_point == (0.0, 0.0)
+    # The feeding anchor is past the headings, so eight bytes do not hold it.
+    assert not restored.feeding_entry_point_known
     assert all(restored.current_heading_known)
     assert restored.lifetime_eat_days == 42
     assert restored.summer_feed_days == 12
@@ -453,7 +453,7 @@ def test_eight_and_four_byte_chart_round_trip():
     coarse = bytearray(4)
     write_memory(coarse, state)
     four = read_memory(coarse)
-    assert four.feeding_entry_point_known
+    assert not four.feeding_entry_point_known
     assert four.lifetime_eat_days == 42
     assert not all(four.current_heading_known)
 

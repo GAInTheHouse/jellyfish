@@ -372,17 +372,14 @@ _PACE_SCHOOL = 0xFF
 
 
 def _founder_slot(rng: random.Random) -> int:
-    """0-based founder index for this player. One process runs one simulation."""
-    counts = getattr(_founder_slot, "counts", None)
-    if counts is None:
-        counts = {}
-        _founder_slot.counts = counts  # type: ignore[attr-defined]
-    key = id(rng)
-    slot = counts.get(key, 0)
-    # A worker process runs many simulations. Ten founders is one run.
-    if slot >= 10:
-        slot = 0
-    counts[key] = slot + 1
+    """0-based founder index for this rng. A new generator starts at 0.
+
+    The count lives on the generator, not on its id. A worker reuses ids
+    after the previous generator is collected, and a fresh one must not
+    inherit that count.
+    """
+    slot = int(getattr(rng, "_jf_founder_slot", 0))
+    setattr(rng, "_jf_founder_slot", slot + 1)
     return slot
 
 

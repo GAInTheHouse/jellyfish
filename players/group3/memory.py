@@ -1090,6 +1090,11 @@ def read_memory(
         state.position = _point_from_signed(
             fields["pos_x16"], fields["pos_y16"], PACKED_COORDINATE_SCALE, 16
         )
+    elif _pair("pos_x14", "pos_y14"):
+        state.position = (
+            (fields["pos_x14"] % 16384) * 1000.0 / 16384.0,
+            (fields["pos_y14"] % 16384) * 1000.0 / 16384.0,
+        )
     elif _pair("pos_x", "pos_y"):
         state.position = _point_from_bins(fields["pos_x"], fields["pos_y"], 6)
 
@@ -1104,7 +1109,7 @@ def read_memory(
         elif fine8:
             steps[index] = _dequantize_heading(fields[f"head8_{index}"], 8)
         elif f"head{index}" in fields and "head_known" in fields:
-            steps[index] = _dequantize_heading(fields[f"head{index}"], 3)
+            steps[index] = _dequantize_heading(fields[f"head{index}"], 5)
         if "head_known" in fields:
             known[index] = bool(known_mask & (1 << index))
     state.current_heading_steps = steps
@@ -1157,7 +1162,7 @@ def read_memory(
             state.zones[ZoneIndex.PREDATOR].center_known = True
             state.zones[ZoneIndex.PREDATOR].center = center
 
-    if "was_feed" in fields:
+    if all(name in fields for name in ("was_feed", "was_breed", "was_pred")):
         state.zones[ZoneIndex.FEEDING].was_inside_yesterday = bool(fields["was_feed"])
         state.zones[ZoneIndex.BREEDING].was_inside_yesterday = bool(fields["was_breed"])
         state.zones[ZoneIndex.PREDATOR].was_inside_yesterday = bool(fields["was_pred"])
@@ -1227,7 +1232,7 @@ def write_memory(
         "quadrant": state.last_quadrant,
         "quadrant_known": int(state.quadrant_known),
         "mature": int(mature),
-        "eat_count": counter,
+        "eat_count": min(31, counter),
         "feed_known": int(state.feeding_entry_point_known and feed_fits),
         "mode": int(state.mode),
         "init": int(state.is_initialized),
@@ -1258,6 +1263,8 @@ def write_memory(
         values["feed_yf"] = _float_bits(state.feeding_entry_point[1])
     values["pos_x"] = _encode_ocean_bin(state.position[0], 6, None)
     values["pos_y"] = _encode_ocean_bin(state.position[1], 6, None)
+    values["pos_x14"] = int(round(state.position[0] / 1000.0 * 16384.0)) % 16384
+    values["pos_y14"] = int(round(state.position[1] / 1000.0 * 16384.0)) % 16384
     values["pos_x16"] = _signed_bits(state.position[0], PACKED_COORDINATE_SCALE, 16)
     values["pos_y16"] = _signed_bits(state.position[1], PACKED_COORDINATE_SCALE, 16)
     values["pos_xf"] = _float_bits(state.position[0])
@@ -1268,7 +1275,7 @@ def write_memory(
         known = bool(state.current_heading_known[index])
         known_mask |= int(known) << index
         steps = state.current_heading_steps[index] if known else 0
-        values[f"head{index}"] = _quantize_heading(steps, 3) if known else 0
+        values[f"head{index}"] = _quantize_heading(steps, 5) if known else 0
         values[f"head8_{index}"] = _quantize_heading(steps, 8) if known else 0
         values[f"head16_{index}"] = steps % HEADING_STEPS_PER_CIRCLE if known else 0
     values["head_known"] = known_mask
@@ -1325,17 +1332,18 @@ def write_memory(
             values[name] = 0
 
     _zero_unless_all(("mature", "eat_count"))
-    _zero_unless_all(("pos_x", "pos_y"))
     _zero_unless_all(("head0", "head1", "head2", "head3", "head_known"))
     _zero_unless_all(("head8_0", "head8_1", "head8_2", "head8_3"))
     _zero_unless_all(("head16_0", "head16_1", "head16_2", "head16_3"))
     _zero_unless_all(("feed_known", "feed_x", "feed_y"))
     _zero_unless_all(("feed_x16", "feed_y16"))
     _zero_unless_all(("feed_xf", "feed_yf"))
+    _zero_unless_all(("pos_x14", "pos_y14"))
+    _zero_unless_all(("was_feed", "was_breed", "was_pred"))
     _zero_unless_all(("pos_x16", "pos_y16"))
     _zero_unless_all(("pos_xf", "pos_yf"))
     _zero_unless_all(("pred_x", "pred_y", "pred_known"))
-    _zero_unless_all(("breed_x", "breed_y", "breed_known"))
+    _zero_unless_all(("breed_x", "breed_y"))
     _zero_unless_all(("pred_x16", "pred_y16"))
     _zero_unless_all(("breed_x16", "breed_y16"))
     _zero_unless_all(("pred_xf", "pred_yf"))

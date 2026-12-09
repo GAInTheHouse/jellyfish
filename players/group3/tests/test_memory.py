@@ -144,7 +144,10 @@ def test_packed_layouts_round_trip_on_their_grid(memory_size):
         # The 7-bit counter stores "mature plus this summer".
         assert restored.summer_feed_days == 12
         assert restored.lifetime_eat_days == 42
-    if field_present(memory_size, "pred_x16") or field_present(memory_size, "pred_xf"):
+    pred_fine = field_present(memory_size, "pred_x16") and field_present(
+        memory_size, "pred_y16"
+    )
+    if pred_fine or field_present(memory_size, "pred_yf"):
         assert restored.zones[ZoneIndex.PREDATOR].center == (5.0, 6.0)
     if field_present(memory_size, "plan0"):
         assert restored.plan_days_per_depth == [25, 0, 10, 1]
@@ -165,7 +168,7 @@ def test_prefix_round_trip_ignores_fields_that_do_not_fit(memory_size):
     write_memory(again, restored)
     assert again == raw
     assert restored.cruise_feed == 1
-    if memory_size >= 2:
+    if field_present(memory_size, "patience"):
         assert restored.patience == 4
     else:
         assert restored.patience == 0
