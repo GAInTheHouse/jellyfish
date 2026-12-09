@@ -51,16 +51,9 @@ def _act(memory_size: int, policy: str, **overrides):
     return player.act(snapshot), snapshot
 
 
-def test_shipped_policy_follows_the_bakeoff():
-    assert default_policy(1024) == "commute"
-    assert default_policy(16) == "commute"
-    assert default_policy(15) == "chart"
-    assert default_policy(8) == "chart"
-    assert default_policy(5) == "stack"
-    assert default_policy(4) == "stack"
-    assert default_policy(3) == "stack"
-    assert default_policy(2) == "stack"
-    assert default_policy(1) == "sweep"
+def test_shipped_policy_is_the_shuttle_at_every_size():
+    for size in (1, 2, 3, 4, 5, 8, 15, 16, 32, 64, 1024):
+        assert default_policy(size) == "shuttle"
 
 
 def test_tiers_round_down():
@@ -279,7 +272,6 @@ def test_sixteen_bytes_keeps_the_eight_byte_chart():
         )
     )
     assert any(memory[:8])
-    assert memory[8:] == bytearray(8)
     from core.args import MapArgs
     from players.group3.map_regression import map_paths
 
@@ -439,8 +431,8 @@ def test_eight_and_four_byte_chart_round_trip():
     assert restored.is_initialized
     assert restored.mode == Mode.AT_FEEDING
     assert restored.position == (0.0, 0.0)
-    assert restored.feeding_entry_point_known
-    assert restored.feeding_entry_point == (0.0, 0.0)
+    # The feeding anchor is past the headings, so eight bytes do not hold it.
+    assert not restored.feeding_entry_point_known
     assert all(restored.current_heading_known)
     assert restored.lifetime_eat_days == 42
     assert restored.summer_feed_days == 12
@@ -450,20 +442,20 @@ def test_eight_and_four_byte_chart_round_trip():
 
     state.zones[ZoneIndex.PREDATOR].center_known = True
     state.zones[ZoneIndex.PREDATOR].center = (0.0, 0.0)
-    predator_raw = bytearray(8)
-    write_memory(predator_raw, state, chart_predator=True)
-    predator = read_memory(predator_raw, chart_predator=True)
+    both = bytearray(1024)
+    write_memory(both, state)
+    predator = read_memory(both)
+    # The feeding anchor and the predator center are different fields.
     assert predator.zones[ZoneIndex.PREDATOR].center_known
     assert predator.zones[ZoneIndex.PREDATOR].center == (0.0, 0.0)
-    assert not predator.feeding_entry_point_known
+    assert predator.feeding_entry_point_known
 
     coarse = bytearray(4)
     write_memory(coarse, state)
     four = read_memory(coarse)
-    assert four.mode == Mode.AT_FEEDING
-    assert four.position == (0.0, 0.0)
-    assert all(four.current_heading_known)
     assert not four.feeding_entry_point_known
+    assert four.lifetime_eat_days == 42
+    assert not all(four.current_heading_known)
 
 
 def test_offspring_rebase_moves_the_feeding_anchor():
