@@ -20,24 +20,15 @@ from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
 from players.group3 import navigation
-from players.group3.memory import (
-    MAXIMUM_BORDER_SAMPLES,
-    MAXIMUM_INTERIOR_POINTS_PER_ZONE,
-    JellyfishMemory,
-    Mode,
-    Point,
-    ZoneIndex,
-    ZoneKnowledge,
-    read_memory,
-    required_memory_bytes,
-    stores_movement_plan,
-    stores_salt,
-    write_memory,
-)
-from players.group3.schedule import (
-    should_leave_for_breeding,
-    should_leave_for_feeding,
-)
+from players.group3.memory import (MAXIMUM_BORDER_SAMPLES,
+                                   MAXIMUM_INTERIOR_POINTS_PER_ZONE,
+                                   JellyfishMemory, Mode, Point, ZoneIndex,
+                                   ZoneKnowledge, read_memory,
+                                   required_memory_bytes, stores_movement_plan,
+                                   stores_salt, write_memory)
+from players.group3.schedule import (LAST_DAY_OF_SUMMER, WINTER_START_DAY,
+                                     should_leave_for_breeding,
+                                     should_leave_for_feeding)
 from players.group3.strategies import Strategies
 from players.group3.tiny import default_policy
 
@@ -71,6 +62,7 @@ class _ActContext:
     # Copy of the player RNG at construction. School coins come from here so
     # they match the four-byte split and do not consume salt draws.
     school_rng: random.Random | None = None
+    lifetime_days: int | None = None
 
 
 _ACT: contextvars.ContextVar[_ActContext] = contextvars.ContextVar("group3_act")
@@ -158,6 +150,7 @@ class Player3(Player):
                 self.rng,
                 chart_predator,
                 self.school_rng,
+                lifetime_days=self.lifetime_days,
             )
         )
         try:
@@ -1134,6 +1127,39 @@ def hold_station(
     return follow_plan(state)
 
 
+def should_leave_with_age_deadline(
+    state: JellyfishMemory,
+    snapshot: JellyfishSnapshot,
+    travel_days: int,
+    capacity: int,
+    last_breeding_day: int,
+) -> bool:
+    """Decide whether to depart given the remaining time to reproduce."""
+    day = snapshot.day_of_year
+    first_birth = max(WINTER_START_DAY, day + travel_days)
+    available_days = last_breeding_day - first_birth + 1
+    if available_days <= 0:
+        return False
+
+    if (
+        snapshot.season == Season.SUMMER
+        and snapshot.in_feeding_zone
+        and not snapshot.in_predator_zone
+    ):
+        days_per_offspring = constants.EAT_DAYS_PER_OFFSPRING
+        extra_days = days_per_offspring - state.summer_feed_days % days_per_offspring
+        if day + extra_days <= LAST_DAY_OF_SUMMER + 1:
+            later_first_birth = max(WINTER_START_DAY, day + extra_days + travel_days)
+            later_available_days = last_breeding_day - later_first_birth + 1
+            if min(capacity + 1, later_available_days) > min(capacity, available_days):
+                return False
+
+    # Leave now when another day's delay could cost at least one birth.
+    return first_birth + capacity > last_breeding_day or should_leave_for_breeding(
+        day, travel_days, capacity
+    )
+
+
 def try_leaving_feeding_for_breeding(
     state: JellyfishMemory, snapshot: JellyfishSnapshot
 ) -> bool:
@@ -1147,6 +1173,22 @@ def try_leaving_feeding_for_breeding(
     capacity = expected_reproduction_capacity(state, snapshot)
     if capacity < 1:
         return False
+    context = _ctx()
+    last_breeding_day = LAST_DAY_OF_WINTER
+    use_age_deadline = (
+        context.strategies.season
+        and context.memory_size in (8, 16)
+        and context.lifetime_days == constants.DAYS_PER_YEAR
+    )
+    if use_age_deadline:
+        # The engine checks old age before executing the day's action.
+        last_living_day = (
+            snapshot.day_of_year + constants.DAYS_PER_YEAR - snapshot.age_days - 1
+        )
+        last_breeding_day = min(last_breeding_day, last_living_day)
+        if last_breeding_day < WINTER_START_DAY:
+            return False
+
     destination = zone_anchor(state, ZoneIndex.BREEDING)
     if destination is None:
         return False
@@ -1169,7 +1211,12 @@ def try_leaving_feeding_for_breeding(
         )
     else:
         travel_days = navigation.plan_total_days(plan)
-    if _ctx().strategies.season:
+    if use_age_deadline:
+        if not should_leave_with_age_deadline(
+            state, snapshot, travel_days, capacity, last_breeding_day
+        ):
+            return False
+    elif context.strategies.season:
         if not should_leave_for_breeding(snapshot.day_of_year, travel_days, capacity):
             return False
     else:
