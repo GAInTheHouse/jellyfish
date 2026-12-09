@@ -19,7 +19,7 @@ from core.depth import Depth
 from core.player import Player
 from core.seasons import Season
 from core.snapshot import JellyfishSnapshot
-from players.group3 import navigation
+from players.group3 import navigation, tiny
 from players.group3.memory import (MAXIMUM_BORDER_SAMPLES,
                                    MAXIMUM_INTERIOR_POINTS_PER_ZONE,
                                    JellyfishMemory, Mode, Point, ZoneIndex,
@@ -118,6 +118,33 @@ class Player3(Player):
             self.school_rng.setstate(rng.getstate())
 
     def act(self, snapshot: JellyfishSnapshot) -> Action:
+        if (
+            self.tiny_policy == "shuttle"
+            and self.memory_size == 1
+            and self.lifetime_days == 2 * constants.DAYS_PER_YEAR
+        ):
+            return one_byte_recovery(snapshot, self.rng)
+
+        action = self._choose_action(snapshot)
+        if (
+            self.tiny_policy == "shuttle"
+            and self.memory_size in (8, 16)
+            and self.lifetime_days == constants.DAYS_PER_YEAR
+            and snapshot.season == Season.WINTER
+            and snapshot.in_breeding_zone
+            and not snapshot.in_predator_zone
+            and snapshot.reproduction_capacity > 0
+        ):
+            # Leave enough days to use the capacity, plus a buffer for drift.
+            remaining_days = min(
+                LAST_DAY_OF_WINTER - snapshot.day_of_year + 1,
+                self.lifetime_days - snapshot.age_days,
+            )
+            if remaining_days > snapshot.reproduction_capacity + 10:
+                return Action(action.depth, action.eat, reproduce=False)
+        return action
+
+    def _choose_action(self, snapshot: JellyfishSnapshot) -> Action:
         # The shuttle is the whole player until headings and a position fit.
         # After that, one-heading and opposite-lane oceans still shuttle
         # (see choose_depth) and every other ocean uses the mode machine.
@@ -172,6 +199,35 @@ class Player3(Player):
             _ACT.reset(token)
         # Eating / reproducing are no-ops outside the right zone and season.
         return Action(chosen_depth, eat=True, reproduce=True)
+
+
+def one_byte_recovery(snapshot: JellyfishSnapshot, rng: random.Random) -> Action:
+    """Try one alternate current after drifting out of the feeding zone."""
+    memory = snapshot.memory
+    held_food_bit = 1 << 7
+    if snapshot.age_days == 0 and memory[0] == 0:
+        memory[0] = rng.randrange(1, held_food_bit)
+    was_holding_food = bool(memory[0] & held_food_bit)
+    memory[0] &= held_food_bit - 1
+
+    breeding = tiny._wants_breeding(
+        snapshot, tiny.SWEEP_TRAVEL_DAYS, tiny._capacity(snapshot, None)
+    )
+    if snapshot.in_predator_zone:
+        return Action(Depth.SURFACE)
+    if tiny._in_goal(snapshot, breeding):
+        if not breeding:
+            memory[0] |= held_food_bit
+        return Action(Depth.DEEP)
+
+    sideways_depth = tiny._sweep_sideways(memory)
+    if was_holding_food and not breeding:
+        return Action(Depth.MEDIUM if sideways_depth == Depth.DEEP else sideways_depth)
+
+    phase = (
+        snapshot.day_of_year - 1 + tiny._sweep_offset(memory, 1)
+    ) % tiny.SWEEP_CYCLE_DAYS
+    return Action(Depth.SURFACE if phase < tiny.SWEEP_SURFACE_DAYS else sideways_depth)
 
 
 # ------------------------------------------------------------------ sensing
