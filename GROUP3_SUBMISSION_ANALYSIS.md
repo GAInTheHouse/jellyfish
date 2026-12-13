@@ -2,13 +2,22 @@
 
 Brief for a report writer. COMS 4444 Fall 2026, Project 4 (Jellyfish). Source is the git history of `players/group3` in this repository, read on Sunday, December 13, 2026. All times below are Eastern Time (EST, UTC−5).
 
-This document says what changed in group 3’s player in each submission window, why that change was made, and what a grader who pulled the shared `main` branch at exactly 1:00:00 PM would have seen. It is source material. It is not the course report.
+This document says what changed in group 3’s player in each submission window and why. It is source material. It is not the course report.
 
 ## How a cycle is defined
 
 Submission cutoffs are Mondays and Wednesdays at 1:00 PM Eastern. A commit counts for a cutoff when its author timestamp is strictly before that cutoff. Every commit to `players/group3` in one window is one submission. The next window starts at the previous cutoff.
 
-Commit time and the shared `main` branch do not always match. Several changes were written before 1:00 PM and merged a few minutes after. The cycles below follow commit time. Each cycle also says what `main` contained at 1:00:00 PM, because that is the player a grader would have run.
+The TA often merged that day’s pull requests after 1:00 PM, sometimes as late as about 2:00 PM. A merge in that window still belongs to the 1:00 PM submission. The submitted player for a cutoff is the group 3 code that remained on `main` after the TA’s pull, through 2:00 PM Eastern. A merge a few minutes after 2:00 PM is named on its own. The snapshot of `main` at 1:00:00 exactly is recorded only so a reader can see what the late pull added. It is not the submission.
+
+| Cutoff | When group 3 reached `main` | Player that stayed |
+| --- | --- | --- |
+| Mon Nov 23 | 1:03 PM, pull request #12 (`6721c31`) | The full geometric player, including the 12:40 PM predator-aware router |
+| Wed Nov 25 | No new group 3 pull | The November 23 player, already on `main` |
+| Mon Nov 30 | 1:10 PM (`9edd1d8`) | Season timing, the predator-safe anchor, and the 64/32/16-byte packs |
+| Wed Dec 2 | 1:04 PM, pull request #24 (`bd5a83b`) | Season, predator, sprint, rim, and park. The 8-byte compact player was merged at 2:04 PM and reverted at 2:04 PM, so it did not stay |
+| Mon Dec 7 | 1:17 PM, pull request #40 (`198e17d`) | Chart, Route, and Sweep, plus the 12:15 PM tweaks |
+| Wed Dec 9 | On `main` before 1:00 PM. Last commit 10:55 AM (`6431fc9`) | The current player: nested memory, the Pace/Atlas school, late birthing, and the one-byte recovery |
 
 There are 16 commits that touch `players/group3`, from November 19 through December 9, 2026. Five cutoffs changed the player. Wednesday, November 25 had no new player commits. Nothing has been committed since December 9 at 10:55 AM, so Monday, December 14 still has the December 9 player.
 
@@ -23,7 +32,7 @@ Authors, as git records them:
 
 ## The thread in one paragraph
 
-The November 23 player is a geometric navigator. It works when it has 263 bytes and the predator is not in the way. It won the day-1 class run and died on three of five random seeds. November 28 makes the commute wait for the season and packs the same plan down to 16 bytes, because 64 bytes was the class setting on day 2 and the float layout did not fit. November 30 answers the seed that still dies when every current points the same way: leave on the fastest exit, slide the route off the disk, and wait out the crossing. December 2’s 8-byte compact player tried to cover the default memory size and was reverted the same afternoon. December 4 admits that under 16 bytes the geometric plan cannot be stored, and ships a different policy per size from a bake-off. December 7 finds that those winners survive fewer of the fixed maps as memory grows, so 2 and 4 bytes become a two-policy school and 16 bytes keeps the 8-byte behavior. December 9 makes memory a single prefix, so each added byte can only add a field, and then specializes 1, 8, and 16 bytes for a one-year or two-year life.
+The November 23 player is a geometric navigator. It works when it has 263 bytes and the predator is not in the way. It won the day-1 class run and died on three of five random seeds. November 28 makes the commute wait for the season and packs the same plan down to 16 bytes, because 64 bytes was the class setting on day 2 and the float layout did not fit. November 30 answers the seed that still dies when every current points the same way: leave on the fastest exit, slide the route off the disk, and wait out the crossing. The TA pulled that player at 1:04 PM on December 2, which is the Wednesday submission. An 8-byte compact player from that morning was merged at 2:04 PM and reverted 27 seconds later, so it did not stay. December 4 admits that under 16 bytes the geometric plan cannot be stored, and ships a different policy per size from a bake-off. December 7 finds that those winners survive fewer of the fixed maps as memory grows, so 2 and 4 bytes become a two-policy school and 16 bytes keeps the 8-byte behavior. December 9 makes memory a single prefix, so each added byte can only add a field, and then specializes 1, 8, and 16 bytes for a one-year or two-year life.
 
 Two experiments must stay separate. The December 4 table is 10 random seeds. The December 7 and December 9 tables are 9 fixed maps by 5 seeds. Chart won the first experiment at 4 and 8 bytes, then lost maps to Pace and Atlas, which is why the shipped 2-byte and 4-byte policy changed two days later.
 
@@ -34,7 +43,7 @@ Two experiments must stay separate. The December 4 table is 10 random seeds. The
 | Mon Nov 23, 1:00 PM | TonyWang, ryn-77 | Stub, then explore / comb / loiter / commute, with predator-aware routes | First design that can learn unknown circles from zone membership alone. Seeds 2–4 were already dying of predation that morning. |
 | Wed Nov 25, 1:00 PM | none | No new commits | Monday’s player is what the class ran. It won a 1024-byte seed and died on seeds 2–4 in the internal grid. |
 | Mon Nov 30, 1:00 PM | Gautam Agarwal | Season timing and packed memory | Leave so the path hits the disk at the season boundary. Pack the same plan into 64, 32, and 16 bytes. |
-| Wed Dec 2, 1:00 PM | Gautam Agarwal, kwang3704 | Predator rescues, then a small-memory attempt | Sprint, rim, and park for one-way currents. An 8-byte compact player was committed, then reverted after the cutoff. |
+| Wed Dec 2, 1:00 PM | Gautam Agarwal, kwang3704 | Predator rescues. The 8-byte attempt did not stay | Sprint, rim, and park, pulled at 1:04 PM. The compact player was merged at 2:04 PM and reverted 27 seconds later. |
 | Mon Dec 7, 1:00 PM | anylah, Gautam Agarwal, Sai Srivatsa | Tiny memory | Revert the 8-byte experiment. Ship Chart, Route, and Sweep. Tighten feeding departure and replan after the predator center is known. |
 | Wed Dec 9, 1:00 PM | Gautam Agarwal, kwang3704 | Current player | Nested memory, a Pace/Atlas school, late birthing on a 1-year life, and a 1-byte recovery on a 2-year life. |
 
@@ -86,9 +95,9 @@ The spec gives no position and no map. A jellyfish knows its depth, the current,
 
 The same morning’s evaluation, `players/group3/results/eval_20261123_120702.csv`, is 5 seeds × J in {10, 20, 40} × lifetime in {3, 4, 5} years, 3600 days, 1024 bytes. Seeds 1 and 5 hit the 2000 cap on every setting (day to 10×J is 632). Seeds 2, 3, and 4 went extinct. Seed 2 died around day 592–1277 with 0 or 1 birth, entirely to predators. Seed 3 and seed 4 also died of predation, with only a handful of births at small J. The predator-aware router is the response to that result, still inside the same morning. The design notes explicitly leave predator avoidance during loiter as later work.
 
-**What was on `main` at 1:00 PM**
+**What the late pull left on `main`**
 
-The 17-line stub. The course merge of `group3-algorithm-player` landed at 1:03 PM (`6721c31`).
+At 1:00:00 PM, `main` still held the 17-line stub. The TA merged `group3-algorithm-player` at 1:03 PM (`6721c31`, course pull request #12). That is inside the late-pull window. The Monday, November 23 submission is the full geometric player, including the predator-aware router from 12:40 PM.
 
 ## Wednesday, November 25, 2026, 1:00 PM
 
@@ -128,9 +137,9 @@ The float layout does not fit 64 bytes. Class day 2 used 64 bytes. On the Monday
 
 Leaving at the first day of fall also wasted the summer. The pull request says the short trip used to enter the breeding zone on day 189. The timed trip enters on day 273. Season alone then lost random seed 5. Adding the predator anchor brought that seed back to the population cap. Stagger and linear algebra each dropped a map the current player already survived, so they stayed off the graded player and remained available for comparison.
 
-**What was on `main` at 1:00 PM**
+**What the late pull left on `main`**
 
-The November 23 player. At 12:27 PM, `main` (`ec5cfd2`) still had the 520-line `player.py` from November 23. The season commit enters course history at 1:10 PM the same day (`9edd1d8`).
+At 12:27 PM, `main` (`ec5cfd2`) still had the 520-line November 23 player. The TA merged the season-and-memory work at 1:10 PM the same day (`9edd1d8`). That is inside the late-pull window. The Monday, November 30 submission is season timing, the predator-safe anchor, and the 64-, 32-, and 16-byte packs. Stagger and linear algebra stay off.
 
 ## Wednesday, December 2, 2026, 1:00 PM
 
@@ -179,19 +188,19 @@ A second policy for memory the packed layouts refuse. The check is `memory_size 
 
 **What happened to it**
 
-The course merged this at 2:04:07 PM (`d5abe27`, pull request #34) and reverted it at 2:04:34 PM (`8ee08d2`, pull request #39, author anylah, message `Revert "Group 3 - 12/2 deliverable"`). The revert message gives no reason. The control flow shows what the commit would have changed: at 64 bytes the rescued geometric player still runs, so the new code only affects the default 8-byte case and anything smaller. The next cycle starts from the rescued player, with the compact policy gone.
+The course merged this at 2:04:07 PM (`d5abe27`, pull request #34) and reverted it at 2:04:34 PM (`8ee08d2`, pull request #39, author anylah, message `Revert "Group 3 - 12/2 deliverable"`). Both timestamps are four minutes after 2:00 PM, just outside the late-pull window used here, and the revert landed 27 seconds after the merge. The compact policy was on `main` for those 27 seconds and did not remain. The revert message gives no reason. At 64 bytes the rescued geometric player still runs, so the compact code would only have affected the default 8-byte case and anything smaller. The player that stayed, and the player the next cycle starts from, is sprint, rim, and park.
 
-**What was on `main` at 1:00 PM**
+**What the late pull left on `main`**
 
-The November 28 season player only (`9edd1d8`, which is the 1:10 PM November 30 merge). Neither the rescues nor the compact policy had been merged. The rescues enter `main` during the afternoon merge batch that starts at 1:04 PM.
+At 1:00:00 PM, `main` still held the November 28 season player (`9edd1d8`). The TA merged the fork at 1:04 PM (`bd5a83b`, pull request #24). That merge contains sprint, rim, and park and does not contain `compact_action`. It is inside the late-pull window. The Wednesday, December 2 submission is season, predator, sprint, rim, and park.
 
 **Class day 2**
 
-`resultsday2.txt` was committed at 1:12 PM (`c94c8d1`, “results from day 2”). The group 3 line is:
+`resultsday2.txt` was committed at 1:12 PM (`c94c8d1`, “results from day 2”), eight minutes after the rescue player was on `main`. The group 3 line is:
 
 `uv run main.py --players 10 -J 20 -S 205 -T 1800 -M 64 --seed 2`
 
-Group 3 finishes at 0. Peak 20, 3 births, 23 eaten, 0 dead of old age. Every other group in that file is alive. This is the seed the rescue work was written for, and the player on `main` at the 1:00 PM cutoff was the season player, which the pull request shows going extinct on seed 2.
+Group 3 finishes at 0. Peak 20, 3 births, 23 eaten, 0 dead of old age. Every other group in that file is alive. The log does not name the commit that was executed. The rescue pull request’s own seed-2 run used J=10 and a 3-year life, and that run survived with sprint, rim, and park. Day 2 used J=20, a 205-year lifetime, and 1800 days, so the class log is a different experiment from the table that justified shipping the rescues.
 
 ## Monday, December 7, 2026, 1:00 PM
 
@@ -232,9 +241,9 @@ Day to 100 is the median of the seeds that reached it. Every winner beat deep-on
 - In `schedule.py`, feeding departure uses a 2-day margin (`ARRIVAL_MARGIN_DAYS_FEEDING = 2`) instead of the 5-day margin still used for breeding. The comment says the earlier arrival is there to maximize eat days.
 - In `tiny.py`, Route’s patience limit drops from 120 missed trips to 90. The comment says this is faster learning from failed routes.
 
-**What was on `main` at 1:00 PM**
+**What the late pull left on `main`**
 
-The reverted rescue player from December 2, 2:04 PM (`8ee08d2`). The tiny-memory policies and the morning tweaks were merged in the 1:16–1:18 PM batch (pull request #40 from `GAInTheHouse/main` at 1:17 PM, among the other groups’ merges).
+At 1:00:00 PM, `main` still held the December 2 rescue player (`8ee08d2`). The TA merged the fork at 1:17 PM (`198e17d`, pull request #40), inside the same 1:15–1:18 PM batch as the other groups. That merge contains Chart, Route, Sweep, the bake-off CSV, and the 12:15 PM tweaks (the replan, the 2-day feeding margin, and patience 90). It does not contain Pace, Atlas, or the fixed-map regression. Those were committed at 7:16 PM the same day and belong to Wednesday, December 9. The Monday, December 7 submission is the tiny-memory player.
 
 ## Wednesday, December 9, 2026, 1:00 PM
 
@@ -322,19 +331,19 @@ All of this runs only when the tiny policy is the shuttle.
   - **Late birthing.** In winter, inside the breeding zone, outside the predator, with reproduction capacity left, `reproduce` is forced off while the remaining window is longer than `capacity + 10` days. The window is the smaller of the days left in winter and the days left in the jellyfish’s life. Offspring are therefore born late. On a one-year life, a jellyfish born early in winter dies at the start of the following winter, before it can breed. One born near the end of winter lives through the next summer and into that winter.
   - **Age-aware departure.** `should_leave_with_age_deadline` replaces the ordinary season departure for these two sizes at a one-year life. The engine checks old age before it runs the day’s action, so the last day the jellyfish can breed is the day before it would die. If that day falls before winter starts, it does not leave for breeding at all. While it is safely in the feeding zone in summer, it stays an extra few eat-days when those days produce one more offspring and that offspring still fits in the remaining winter days. Otherwise it leaves as soon as another day’s delay would cost a birth.
 
-**What was on `main` at 1:00 PM**
+**What the late pull left on `main`**
 
-This player. The last commit is 10:55 AM (`6431fc9`). That commit is still the tip of `main` on December 13.
+This player was already on `main` before 1:00 PM. The last commit is 10:55 AM (`6431fc9`). Nothing further was merged by 2:30 PM. That commit is still the tip of `main` on December 13.
 
 ## Facts a report should keep straight
 
-These are the places where “we committed it before 1:00 PM” and “the class ran it” are different statements.
+Treat a TA merge through about 2:00 PM Eastern as that day’s 1:00 PM submission. The table in “How a cycle is defined” is the list of those pulls.
 
-- At 1:00 PM on Monday, November 23, `main` held the 17-line stub. TonyWang’s player was committed between 11:58 AM and 12:40 PM and merged at 1:03 PM.
-- At 1:00 PM on Monday, November 30, `main` held the November 23 player. The season-and-memory commit was written at 8:38 PM on November 28 and merged into course history at 1:10 PM on November 30.
-- At 1:00 PM on Wednesday, December 2, `main` held the November 28 season player. Sprint, rim, and park were committed at 6:53 PM on November 30 and merged after 1:00 PM on December 2. The 8-byte compact player was committed at 10:36 AM on December 2, merged at 2:04 PM, and reverted at 2:04 PM. Day 2’s extinct result (final 0, 3 births, 23 eaten, 64 bytes, seed 2) matches the season player, which is what `main` held at the cutoff.
-- At 1:00 PM on Monday, December 7, `main` held the predator-rescue player from the December 2 revert. Chart, Route, Sweep, and the morning tweaks were committed earlier and merged at 1:16–1:18 PM.
-- At 1:00 PM on Wednesday, December 9, `main` held the current player, including nested memory and late birthing. That is still the tip.
+- Monday, November 23 is the full geometric player. The stub was what `main` held at 1:00:00. The TA pulled the real player at 1:03 PM.
+- Monday, November 30 is season timing plus the packed layouts. The November 23 player was what `main` held at 12:27 PM. The TA pulled the new player at 1:10 PM.
+- Wednesday, December 2 is sprint, rim, and park on top of the season player. The TA pulled that at 1:04 PM. The 8-byte compact player was merged at 2:04 PM and reverted at 2:04 PM, so it is an attempt from that morning and it is not the player that remained.
+- Monday, December 7 is Chart, Route, Sweep, and the morning tweaks. The TA pulled those at 1:17 PM. Pace, Atlas, and the map grid came at 7:16 PM and are the Wednesday, December 9 submission, together with the December 9 morning commits.
+- Wednesday, December 9 was on `main` before 1:00 PM. There was no late pull that day.
 
 The December 4 bake-off (10 random seeds, reported as alive/10) and the December 7 map grid (9 maps by 5 seeds, reported as alive/45) are different experiments. Chart’s bake-off win at 4 and 8 bytes is why it was shipped on December 4. Its losses on `heavy_overlap` and `group7_birth_lanes` are why December 7 replaced the 2-byte and 4-byte policy with the Pace/Atlas school and gated the 8-byte chart with Pace.
 
